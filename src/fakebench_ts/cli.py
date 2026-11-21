@@ -7,6 +7,7 @@ from pathlib import Path
 
 from . import __version__
 from .dataset import (
+    DEFAULT_SPEC,
     SPECS,
     Spec,
     generate_dataset,
@@ -16,7 +17,7 @@ from .dataset import (
     write_reference,
 )
 from .distributions import FAMILIES
-from .metrics import evaluate
+from .metrics import COVARIATE_SUFFIX, evaluate
 from .models import (
     BASELINES,
     MODELS,
@@ -28,7 +29,13 @@ from .models import (
 )
 from .report import leaderboard, write_plots
 
-DEFAULT_DATA = "data/fakebench_v1.parquet"  # the dataset in the repository
+# Where `generate` puts the current built-in dataset.
+DEFAULT_DATA = f"data/fakebench_{DEFAULT_SPEC}.parquet"
+
+
+def _beside(data, name):
+    """A folder for one dataset's forecasts or results, next to the dataset."""
+    return Path(data).with_suffix("") / name
 
 
 def _option(text):
@@ -43,10 +50,17 @@ def _option(text):
 
 def _generate(args):
     spec = SPECS[args.spec] if args.spec in SPECS else Spec.from_json(args.spec)
-    dataset = generate_dataset(spec)
-    path = save_dataset(
-        dataset, args.out or f"fakebench_data/fakebench_{spec.name}.parquet"
-    )
+    print(f"Generating spec {spec.name}; the built-in v2 takes a few minutes")
+
+    def progress(done, total):
+        if done % 100 == 0 or done == total:
+            print(f"\r{done}/{total} series", end="", flush=True)
+
+    dataset = generate_dataset(spec, progress)
+    print()
+    # Only the current built-in dataset goes where `run` and `score` look.
+    folder = "data" if spec == SPECS[DEFAULT_SPEC] else "fakebench_data"
+    path = save_dataset(dataset, args.out or f"{folder}/fakebench_{spec.name}.parquet")
     counts = {}
     for series in dataset:
         counts[series.track] = counts.get(series.track, 0) + 1
@@ -84,7 +98,7 @@ def _run(args):
         limit=args.limit,
         progress=progress,
     )
-    out = args.out or Path(args.data).parent / "forecasts" / f"{name}.parquet"
+    out = args.out or _beside(args.data, "forecasts") / f"{name}.parquet"
     save_forecasts(
         forecasts,
         out,
@@ -99,7 +113,7 @@ def _run(args):
 def _score(args):
     dataset = load_dataset(args.data)
     paths = []
-    default = Path(args.data).parent / "forecasts"
+    default = _beside(args.data, "forecasts")
     for item in map(Path, args.forecasts or [default]):
         if item.is_dir():
             paths += sorted(item.glob("*.parquet"))
@@ -114,7 +128,10 @@ def _score(args):
             raise SystemExit(f"{path} was made for a different dataset file")
         forecasts_by_model[metadata["model"]] = forecasts
         submitted.append(metadata["model"])
-    covered = [set(f) for f in forecasts_by_model.values()]
+    covered = [
+        {key for key in forecasts if not key.endswith(COVARIATE_SUFFIX)}
+        for forecasts in forecasts_by_model.values()
+    ]
     for name in args.baselines:
         if name not in forecasts_by_model:
             forecasts_by_model[name] = run_forecaster(MODELS[name](), dataset)
@@ -126,7 +143,7 @@ def _score(args):
     results, per_series = evaluate(
         dataset, forecasts_by_model, bootstrap=args.bootstrap
     )
-    out = Path(args.out or Path(args.data).parent / "results")
+    out = Path(args.out or _beside(args.data, "results"))
     out.mkdir(parents=True, exist_ok=True)
     (out / "results.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
     table = leaderboard(results)
@@ -153,7 +170,7 @@ def _list(args):
         print(f"  {name:16} {factory.__doc__.splitlines()[0]}")
     print("\nStep distributions:")
     for family in FAMILIES.values():
-        print(f"  {family.name:16} [{family.track}] {family.summary}")
+        print(f"  {family.name:22} [{family.track}] {family.summary}")
     return 0
 
 
@@ -167,9 +184,15 @@ def main(argv=None):
     commands = parser.add_subparsers(dest="command", required=True)
 
     generate = commands.add_parser("generate", help="create the benchmark data")
-    generate.add_argument("--spec", default="v1", help="built-in name or JSON file")
     generate.add_argument(
-        "--out", help="default: fakebench_data/fakebench_<spec>.parquet"
+        "--spec",
+        default=DEFAULT_SPEC,
+        help=f"built-in name ({', '.join(SPECS)}) or JSON file; default {DEFAULT_SPEC}",
+    )
+    generate.add_argument(
+        "--out",
+        help=f"default: {DEFAULT_DATA} for {DEFAULT_SPEC}, "
+        "fakebench_data/fakebench_<spec>.parquet for any other spec",
     )
     generate.add_argument(
         "--write-reference", action="store_true", help=argparse.SUPPRESS
@@ -180,7 +203,9 @@ def main(argv=None):
     run.add_argument("--model", required=True, help="built-in name or file.py:factory")
     run.add_argument("--data", default=DEFAULT_DATA)
     run.add_argument("--name", help="label in the results (default: model name)")
-    run.add_argument("--out", help="default: <data folder>/forecasts/<name>.parquet")
+    run.add_argument(
+        "--out", help="default: <data file without .parquet>/forecasts/<name>.parquet"
+    )
     run.add_argument(
         "--option",
         action="append",
@@ -198,16 +223,17 @@ def main(argv=None):
     score.add_argument(
         "--forecasts",
         nargs="*",
-        help="forecast files or folders (default: <data folder>/forecasts)",
+        help="forecast files or folders "
+        "(default: <data file without .parquet>/forecasts)",
     )
     score.add_argument(
         "--baselines",
         nargs="*",
-        default=["naive", "drift", "mean"],
+        default=["naive", "drift", "mean", "median"],
         choices=BASELINES,
-        help="reference forecasts to include (default: naive drift mean)",
+        help="reference forecasts to include (default: naive drift mean median)",
     )
-    score.add_argument("--out", help="default: <data folder>/results")
+    score.add_argument("--out", help="default: <data file without .parquet>/results")
     score.add_argument("--bootstrap", type=int, default=2000)
     score.add_argument("--no-plots", action="store_true")
     score.set_defaults(run=_score)
@@ -216,7 +242,10 @@ def main(argv=None):
     show.set_defaults(run=_list)
 
     args = parser.parse_args(argv)
-    return args.run(args)
+    try:
+        return args.run(args)
+    except FileNotFoundError as error:
+        raise SystemExit(str(error)) from None
 
 
 if __name__ == "__main__":

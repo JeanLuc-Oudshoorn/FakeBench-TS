@@ -1,6 +1,8 @@
 """FakeBench-TS: forecasting models on series that cannot be predicted."""
 
 from .dataset import (
+    DEFAULT_SPEC,
+    QUANTILE_LEVELS,
     SPECS,
     Dataset,
     Series,
@@ -9,7 +11,7 @@ from .dataset import (
     load_dataset,
     save_dataset,
 )
-from .distributions import FAMILIES
+from .distributions import FAMILIES, STATES
 from .metrics import evaluate, score_forecasts, summarise
 from .models import (
     MODELS,
@@ -19,12 +21,15 @@ from .models import (
 )
 from .report import leaderboard, write_plots
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"
 
 __all__ = [
+    "DEFAULT_SPEC",
     "FAMILIES",
     "MODELS",
+    "QUANTILE_LEVELS",
     "SPECS",
+    "STATES",
     "Dataset",
     "Series",
     "Spec",

@@ -11,23 +11,34 @@ Two kinds of measurement come out of this:
 * **Departure** of the forecast from the optimal forecast. Because the optimal
   forecast is known exactly, this needs no future values and has no noise from
   them: it is zero for a model that invents nothing.
+
+A forecast with quantiles is also scored on its uncertainty: how often the
+outcomes fall inside its bands, and how its bands and its quantile loss
+compare with the true quantiles of the generating process.
 """
 
 import numpy as np
 import pandas as pd
+
+from .dataset import MEDIAN, QUANTILE_LEVELS
 
 # The recent trend a model might extrapolate is measured over this many
 # horizons at the end of the context.
 TREND_WINDOW_HORIZONS = 2
 # Name under which the optimal forecast appears among the scored models.
 OPTIMAL = "optimal"
+# A model that takes covariates forecasts a series with covariates twice. The
+# forecast made with them is stored under the series id plus this suffix.
+COVARIATE_SUFFIX = "+cov"
+_LEVELS = np.array(QUANTILE_LEVELS)[:, None]
+_BELOW = [f"below_{round(100 * level)}" for level in QUANTILE_LEVELS]
 
 DEFINITIONS = {
     "mase": "Mean absolute error over the horizon divided by the mean absolute "
     "one-step change in the context; averaged over series.",
     "optimal_mase": "The same for the optimal forecast (the last value on the "
     "symmetric track; the last value plus the exact median of the coming steps "
-    "on the skewed track).",
+    "on the skewed track; the level the noise sits at on the noise track).",
     "mase_ratio": "mase / optimal_mase. 1 is the best any forecast can expect; "
     "1.10 means 10% more error than necessary. The interval is a 95% bootstrap "
     "over series.",
@@ -51,6 +62,22 @@ DEFINITIONS = {
     "last step: 1 means all the way, 0 not at all.",
     "structure_r2": "Share of the variation in where forecasts end that trend "
     "following and mean reversion explain together.",
+    "quantile_loss": "Mean quantile (pinball) loss over the nine quantiles from "
+    "10% to 90% and the horizon, doubled so that the 50% quantile counts as "
+    "absolute error, in typical steps.",
+    "quantile_loss_ratio": "quantile_loss divided by the same loss for the true "
+    "quantiles. The true quantiles are those of someone who knows the generating "
+    "process, its parameters and its current volatility, so 1 is a floor that a "
+    "model working from the history alone cannot quite reach.",
+    "coverage_80": "Share of outcomes between the model's 10% and 90% quantiles. "
+    "It should be 0.80; less means the band is too narrow (overconfident).",
+    "calibration": "For each quantile from 10% to 90%, the share of outcomes "
+    "below it (an outcome equal to it counts half). It should equal the level.",
+    "band_width_ratio": "Width of the model's 10%-90% band divided by the width "
+    "of the true band; median over series. 1 is the right width.",
+    "covariate_shift": "Mean absolute distance between the forecast made with "
+    "the covariates and the one made without, in typical steps. The covariates "
+    "say nothing about the target, so 0 is correct.",
 }
 
 
@@ -65,24 +92,45 @@ def recent_slope(context, horizon):
     return float(steps @ (window - window.mean()) / (steps @ steps))
 
 
+def split_forecast(forecast, horizon):
+    """(point forecast, quantiles or None) from [horizon] or [levels, horizon]."""
+    forecast = np.asarray(forecast, dtype=float)
+    if not np.isfinite(forecast).all():
+        raise ValueError("it has values that are not finite")
+    if forecast.shape == (horizon,):
+        return forecast, None
+    if forecast.shape == (len(QUANTILE_LEVELS), horizon):
+        return forecast[MEDIAN], forecast
+    raise ValueError(
+        f"its shape must be ({horizon},) or ({len(QUANTILE_LEVELS)}, {horizon}), "
+        f"not {forecast.shape}"
+    )
+
+
+def _quantile_loss(quantiles, future):
+    error = future - quantiles
+    return 2 * float(np.mean(np.maximum(_LEVELS * error, (_LEVELS - 1) * error)))
+
+
 def score_forecasts(dataset, forecasts, *, series_ids=None, steps=None):
     """Per-series scores and per-step curves for one model.
 
-    `forecasts` maps series id to the point forecast for each horizon step.
-    `steps` scores only the first so many steps of each forecast, as if the
-    horizon were that short. Returns a frame with one row per series and a
-    dict of [series, step] arrays.
+    `forecasts` maps series id to the forecast: the point forecast for each
+    horizon step, or the quantiles [level, step] at `QUANTILE_LEVELS`, whose
+    median is then the point forecast. `steps` scores only the first so many
+    steps of each forecast, as if the horizon were that short. Returns a frame
+    with one row per series and a dict of [series, step] arrays.
     """
     rows, curves = [], {"error": [], "optimal_error": [], "departure": []}
     for series in dataset:
         if series_ids is not None and series.series_id not in series_ids:
             continue
-        forecast = np.asarray(forecasts[series.series_id], dtype=float)
-        if forecast.shape != (series.horizon,) or not np.isfinite(forecast).all():
-            raise ValueError(
-                f"Forecast for {series.series_id} must be {series.horizon} finite "
-                f"values, got shape {forecast.shape}"
+        try:
+            forecast, quantiles = split_forecast(
+                forecasts[series.series_id], series.horizon
             )
+        except ValueError as error:
+            raise ValueError(f"Forecast for {series.series_id}: {error}") from None
         horizon = series.horizon if steps is None else steps
         forecast = forecast[:horizon]
         future = series.future[:horizon]
@@ -95,11 +143,38 @@ def score_forecasts(dataset, forecasts, *, series_ids=None, steps=None):
         # The shape the model drew, measured from the last observed value.
         path = (forecast - last) / scale
         net_move = path[-1] - path[0]
+        uncertainty = {}
+        if quantiles is not None:
+            quantiles = quantiles[:, :horizon]
+            width = (quantiles[-1] - quantiles[0]) / scale
+            inside = (future >= quantiles[0]) & (future <= quantiles[-1])
+            below = (future < quantiles) + 0.5 * (future == quantiles)
+            uncertainty = {
+                "quantile_loss": _quantile_loss(quantiles, future) / scale,
+                "optimal_quantile_loss": np.nan,
+                "coverage_80": inside.mean(),
+                "band_width": width.mean(),
+                "optimal_band_width": np.nan,
+                **dict(zip(_BELOW, below.mean(axis=1))),
+            }
+            curves.setdefault("coverage_80", []).append(inside.astype(float))
+            true = series.quantile_forecast
+            if true is not None:
+                true = true[:, :horizon]
+                true_width = (true[-1] - true[0]) / scale
+                uncertainty["optimal_quantile_loss"] = (
+                    _quantile_loss(true, future) / scale
+                )
+                uncertainty["optimal_band_width"] = true_width.mean()
+                curves.setdefault("band_width", []).append(width)
+                curves.setdefault("optimal_band_width", []).append(true_width)
         rows.append(
             {
                 "series_id": series.series_id,
                 "track": series.track,
                 "family": series.family,
+                "state": series.state,
+                "volatility": series.volatility,
                 "context_length": series.context_length,
                 "mase": error.mean(),
                 "optimal_mase": optimal_error.mean(),
@@ -112,11 +187,14 @@ def score_forecasts(dataset, forecasts, *, series_ids=None, steps=None):
                 # recent trend, or returned to the context mean, in full.
                 "trend_pull": recent_slope(series.context, horizon) * horizon / scale,
                 "mean_pull": (series.context.mean() - last) / scale,
+                **uncertainty,
             }
         )
         curves["error"].append(error)
         curves["optimal_error"].append(optimal_error)
         curves["departure"].append(distance)
+    if len(curves.get("coverage_80", rows)) != len(rows):
+        raise ValueError("Either every forecast of a model has quantiles or none has")
     return pd.DataFrame(rows), {k: np.asarray(v) for k, v in curves.items()}
 
 
@@ -137,6 +215,37 @@ def _structure(frame):
     }
 
 
+def _uncertainty(frame, picks):
+    """The quantile part of a summary; empty for a model without quantiles."""
+    if "quantile_loss" not in frame:
+        return {}
+    loss = frame["quantile_loss"].to_numpy()
+    summary = {
+        "quantile_loss": float(loss.mean()),
+        "coverage_80": float(frame["coverage_80"].mean()),
+        "calibration": [float(frame[name].mean()) for name in _BELOW],
+        "band_width": float(frame["band_width"].mean()),
+    }
+    best = frame["optimal_quantile_loss"].to_numpy()
+    if not np.isfinite(best).all():
+        return summary  # a dataset without true quantiles
+    ratios = loss[picks].mean(1) / best[picks].mean(1)
+    width = frame["band_width"].to_numpy()
+    true_width = frame["optimal_band_width"].to_numpy()
+    wide = true_width > 0
+    return {
+        **summary,
+        "optimal_quantile_loss": float(best.mean()),
+        "quantile_loss_ratio": float(loss.mean() / best.mean()),
+        "quantile_loss_ratio_ci95": [
+            float(v) for v in np.quantile(ratios, [0.025, 0.975])
+        ],
+        "band_width_ratio": float(np.median(width[wide] / true_width[wide]))
+        if wide.any()
+        else None,
+    }
+
+
 def summarise(frame, *, bootstrap=2000, seed=0):
     """Aggregate one model's per-series scores."""
     mase = frame["mase"].to_numpy()
@@ -145,13 +254,19 @@ def summarise(frame, *, bootstrap=2000, seed=0):
     picks = np.random.default_rng(seed).integers(0, count, size=(bootstrap, count))
     resampled = mase[picks].mean(1) / optimal[picks].mean(1)
     low, high = np.quantile(resampled, [0.025, 0.975])
+    # A series where either error is exactly zero has no ratio of its own.
+    positive = (mase > 0) & (optimal > 0)
     return {
         "series": count,
         "mase": float(mase.mean()),
         "optimal_mase": float(optimal.mean()),
         "mase_ratio": float(mase.mean() / optimal.mean()),
         "mase_ratio_ci95": [float(low), float(high)],
-        "geometric_mean_ratio": float(np.exp(np.mean(np.log(mase / optimal)))),
+        "geometric_mean_ratio": float(
+            np.exp(np.mean(np.log(mase[positive] / optimal[positive])))
+        )
+        if positive.any()
+        else 1.0,
         "beats_optimal": float(np.mean((mase < optimal) + 0.5 * (mase == optimal))),
         "departure": float(frame["departure"].mean()),
         "departure_median": float(frame["departure"].median()),
@@ -160,7 +275,78 @@ def summarise(frame, *, bootstrap=2000, seed=0):
         "net_move": float(frame["net_move"].abs().mean()),
         "oscillation": float(frame["oscillation"].mean()),
         **_structure(frame),
+        **_uncertainty(frame, picks),
     }
+
+
+def _by_horizon(curves, index):
+    """Per-step curves over the series at `index`."""
+    values = {
+        name: curves[name][index].mean(0).tolist()
+        for name in ("error", "optimal_error", "departure", "coverage_80")
+        if name in curves
+    }
+    if "optimal_band_width" in curves:
+        true = curves["optimal_band_width"][index]
+        ratio = np.full(true.shape, np.nan)
+        np.divide(curves["band_width"][index], true, out=ratio, where=true > 0)
+        if np.isfinite(ratio).any(axis=0).all():
+            values["band_width_ratio"] = np.nanmedian(ratio, axis=0).tolist()
+    return values
+
+
+def _covariate_effect(without, given, shift, covariates, *, bootstrap, seed=0):
+    """What being given meaningless covariates did, on the same series.
+
+    `without` and `given` are score frames with the same rows; `shift` is the
+    distance between the two forecasts of each series; `covariates` holds the
+    covariates of each series.
+    """
+    count = len(given)
+    picks = np.random.default_rng(seed).integers(0, count, size=(bootstrap, count))
+    change = (given["departure"] - without["departure"]).to_numpy()
+    mase, plain = given["mase"].to_numpy(), without["mase"].to_numpy()
+    ratios = mase[picks].mean(1) / plain[picks].mean(1)
+    best = given["optimal_mase"].mean()
+
+    def part(mask):
+        return {
+            "series": int(mask.sum()),
+            "covariate_shift": float(shift[mask].mean()),
+            "departure_without": float(without["departure"][mask].mean()),
+            "departure_with": float(given["departure"][mask].mean()),
+        }
+
+    kinds = sorted({c.kind for cs in covariates for c in cs})
+    known = np.array([any(c.known_future for c in cs) for cs in covariates])
+    effect = {
+        **part(np.ones(count, dtype=bool)),
+        "covariate_shift_median": float(np.median(shift)),
+        "departure_change": float(change.mean()),
+        "departure_change_ci95": [
+            float(v) for v in np.quantile(change[picks].mean(1), [0.025, 0.975])
+        ],
+        "mase_ratio_without": float(plain.mean() / best),
+        "mase_ratio_with": float(mase.mean() / best),
+        "error_with_vs_without": float(mase.mean() / plain.mean()),
+        "error_with_vs_without_ci95": [
+            float(v) for v in np.quantile(ratios, [0.025, 0.975])
+        ],
+        # A series counts under every kind of covariate it has.
+        "by_kind": {
+            kind: part(np.array([any(c.kind == kind for c in cs) for cs in covariates]))
+            for kind in kinds
+        },
+        "by_role": {
+            name: part(mask)
+            for name, mask in (("known_future", known), ("past_only", ~known))
+            if mask.any()
+        },
+    }
+    if "coverage_80" in given and "coverage_80" in without:
+        effect["coverage_80_without"] = float(without["coverage_80"].mean())
+        effect["coverage_80_with"] = float(given["coverage_80"].mean())
+    return effect
 
 
 def evaluate(dataset, forecasts_by_model, *, bootstrap=2000, horizons=(32, 64)):
@@ -171,18 +357,40 @@ def evaluate(dataset, forecasts_by_model, *, bootstrap=2000, horizons=(32, 64)):
     `by_horizon_length` (horizon, then context length or `all`).
 
     The optimal forecast is always scored too, as the model `optimal`, so its
-    own shape is on record where it is not simply the last value.
+    own shape is on record where it is not simply the last value. Where the
+    dataset has the true quantiles, they are its quantiles.
+
+    A model's forecasts made with covariates (ids ending in `+cov`) are
+    compared with its own forecasts of the same series without them, under
+    `covariates`. Everything else scores the forecasts made without.
 
     Returns (results, per_series): a nested dict ready for JSON and one frame
     with a row per model and series.
     """
     if OPTIMAL in forecasts_by_model:
         raise ValueError(f"The model name {OPTIMAL!r} is reserved")
-    forecasts_by_model = {
-        OPTIMAL: {series.series_id: series.optimal_forecast for series in dataset},
-        **forecasts_by_model,
+    with_quantiles = all(series.quantile_offset is not None for series in dataset)
+    plain = {
+        OPTIMAL: {
+            series.series_id: series.quantile_forecast
+            if with_quantiles
+            else series.optimal_forecast
+            for series in dataset
+        }
     }
-    shared = set.intersection(*(set(f) for f in forecasts_by_model.values()))
+    given = {}
+    for model, forecasts in forecasts_by_model.items():
+        plain[model] = {
+            key: value
+            for key, value in forecasts.items()
+            if not key.endswith(COVARIATE_SUFFIX)
+        }
+        given[model] = {
+            key[: -len(COVARIATE_SUFFIX)]: value
+            for key, value in forecasts.items()
+            if key.endswith(COVARIATE_SUFFIX)
+        }
+    shared = set.intersection(*(set(f) for f in plain.values()))
     if not shared:
         raise ValueError("The models have no forecast series in common")
     cuts = sorted(h for h in set(horizons) if 2 <= h < dataset.horizon)
@@ -193,32 +401,35 @@ def evaluate(dataset, forecasts_by_model, *, bootstrap=2000, horizons=(32, 64)):
             "sha256": dataset.sha256,
             "horizon": dataset.horizon,
             "horizons": cuts,
+            "quantile_levels": list(QUANTILE_LEVELS),
             "series": len(dataset),
             "scored_series": len(shared),
         },
         "definitions": DEFINITIONS,
         "models": {},
     }
+    by_id = {series.series_id: series for series in dataset}
+    groups = (
+        ("family", False),
+        ("state", True),
+        ("volatility", True),
+        ("context_length", True),
+    )
     frames = []
-    for model, forecasts in forecasts_by_model.items():
+    for model, forecasts in plain.items():
         frame, curves = score_forecasts(dataset, forecasts, series_ids=shared)
         tracks = {}
         for track, rows in frame.groupby("track", sort=True):
-            index = rows.index.to_numpy()
             tracks[track] = {
                 "overall": summarise(rows, bootstrap=bootstrap),
-                "by_family": {
-                    name: summarise(group, bootstrap=bootstrap)
-                    for name, group in rows.groupby("family", sort=False)
+                **{
+                    f"by_{column}": {
+                        str(name): summarise(group, bootstrap=bootstrap)
+                        for name, group in rows.groupby(column, sort=ordered)
+                    }
+                    for column, ordered in groups
                 },
-                "by_context_length": {
-                    str(length): summarise(group, bootstrap=bootstrap)
-                    for length, group in rows.groupby("context_length", sort=True)
-                },
-                "by_horizon": {
-                    name: values[index].mean(0).tolist()
-                    for name, values in curves.items()
-                },
+                "by_horizon": _by_horizon(curves, rows.index.to_numpy()),
             }
         for steps in cuts:
             cut = (
@@ -236,6 +447,33 @@ def evaluate(dataset, forecasts_by_model, *, bootstrap=2000, horizons=(32, 64)):
                         for length, group in rows.groupby("context_length", sort=True)
                     },
                 }
+        frames.append(frame.assign(model=model, covariates_given=False))
+        twice = shared & set(given.get(model, ()))
+        if twice:
+            # The same series again, forecast with their covariates.
+            other, _ = score_forecasts(dataset, given[model], series_ids=twice)
+            same = frame[frame["series_id"].isin(twice)].reset_index(drop=True)
+            shift = np.array(
+                [
+                    np.mean(
+                        np.abs(
+                            split_forecast(given[model][i], dataset.horizon)[0]
+                            - split_forecast(forecasts[i], dataset.horizon)[0]
+                        )
+                    )
+                    / mase_scale(by_id[i].context)
+                    for i in other["series_id"]
+                ]
+            )
+            for track, rows in other.groupby("track", sort=True):
+                index = rows.index.to_numpy()
+                tracks[track]["covariates"] = _covariate_effect(
+                    same.loc[index].reset_index(drop=True),
+                    rows.reset_index(drop=True),
+                    shift[index],
+                    [by_id[i].covariates for i in rows["series_id"]],
+                    bootstrap=bootstrap,
+                )
+            frames.append(other.assign(model=model, covariates_given=True))
         results["models"][model] = {"tracks": tracks}
-        frames.append(frame.assign(model=model))
     return results, pd.concat(frames, ignore_index=True)

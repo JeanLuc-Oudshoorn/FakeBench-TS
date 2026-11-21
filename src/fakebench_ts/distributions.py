@@ -5,6 +5,11 @@ walk is its last observed value. The benchmark scores absolute error, whose
 best forecast is the *median* of the future value, not its mean. The two
 agree for the symmetric families. For the skewed families they differ, and
 ``median_of_sum`` gives the exact median of the sum of the next ``h`` steps.
+
+Each family also has a place in Mandelbrot's states of randomness (Fractals
+and Scaling in Finance, 1997), which order distributions by how much a single
+draw can dominate a sum. The seventh state, extreme randomness, has no mean
+and produces values too large for 32-bit numbers, so no family covers it.
 """
 
 import math
@@ -16,6 +21,27 @@ from scipy import special, stats
 
 SYMMETRIC = "symmetric"
 SKEWED = "skewed"
+
+# State number -> (name, what defines it).
+STATES = {
+    1: ("proper mild", "no single step stands out, even among two"),
+    2: (
+        "borderline mild",
+        "one of two steps can dominate; over many steps none does",
+    ),
+    3: (
+        "slow, delocalized moments",
+        "tails heavier than exponential, lighter than any power law "
+        "(stretched exponential)",
+    ),
+    4: (
+        "slow, localized moments",
+        "all moments finite, but each one is set by a different range of "
+        "rare values (lognormal)",
+    ),
+    5: ("pre-wild", "power-law tails with finite variance"),
+    6: ("wild", "infinite variance: one step can dominate any sum"),
+}
 
 
 def _zero_median(params, horizon):
@@ -35,6 +61,10 @@ class Family:
     draw: Callable[[np.random.Generator, dict, int], np.ndarray]
     # Median of the sum of the next 1..horizon steps at scale 1.
     median_of_sum: Callable[[dict, int], np.ndarray] = _zero_median
+    # The state of randomness (a key of STATES) of a series with these parameters.
+    state: Callable[[dict], int] = lambda params: 1
+    # Whether the draws can also be used as noise around a level.
+    as_noise: bool = True
 
 
 def _no_params(std):
@@ -72,6 +102,21 @@ def _jump_draw(rng, params, count):
 
 def _sign(rng):
     return 1.0 if rng.random() < 0.5 else -1.0
+
+
+def _random_signs(rng, sizes):
+    """Sizes with a random sign each: symmetric around zero whatever the sizes."""
+    return np.where(rng.random(len(sizes)) < 0.5, sizes, -sizes)
+
+
+def _weibull_params(rng):
+    shape = rng.uniform(0.3, 0.8)
+    return {"shape": shape, "std": math.sqrt(math.gamma(1 + 2 / shape))}
+
+
+def _lognormal_params(rng):
+    sigma = rng.uniform(0.5, 1.5)
+    return {"sigma": sigma, "std": math.exp(sigma**2)}
 
 
 def _gamma_params(rng):
@@ -150,6 +195,7 @@ FAMILIES = {
             "Student-t steps with 3 to 30 degrees of freedom: heavier tails, finite variance.",
             _student_t_params(3.0, 30.0, log_uniform=True),
             lambda rng, params, count: rng.standard_t(params["df"], count),
+            state=lambda params: 5,
         ),
         Family(
             "student_t_heavy",
@@ -158,6 +204,7 @@ FAMILIES = {
             "steps; the variance is infinite at 2 or fewer.",
             _student_t_params(1.5, 3.0, log_uniform=False),
             lambda rng, params, count: rng.standard_t(params["df"], count),
+            state=lambda params: 6 if params["df"] <= 2 else 5,
         ),
         Family(
             "laplace",
@@ -165,6 +212,7 @@ FAMILIES = {
             "Laplace (double exponential) steps.",
             _no_params(math.sqrt(2.0)),
             lambda rng, params, count: rng.laplace(0.0, 1.0, count),
+            state=lambda params: 2,
         ),
         Family(
             "logistic",
@@ -194,6 +242,37 @@ FAMILIES = {
             "stretches broken by sudden jumps in either direction.",
             _jump_params,
             _jump_draw,
+            state=lambda params: 2,
+        ),
+        Family(
+            "stretched_exponential",
+            SYMMETRIC,
+            "Steps of random sign whose size is Weibull with shape 0.3 to 0.8: "
+            "tails between exponential and power law.",
+            _weibull_params,
+            lambda rng, params, count: _random_signs(
+                rng, rng.weibull(params["shape"], count)
+            ),
+            state=lambda params: 3,
+        ),
+        Family(
+            "sign_lognormal",
+            SYMMETRIC,
+            "Steps of random sign whose size is lognormal (sigma 0.5 to 1.5).",
+            _lognormal_params,
+            lambda rng, params, count: _random_signs(
+                rng, rng.lognormal(0.0, params["sigma"], count)
+            ),
+            state=lambda params: 4,
+        ),
+        Family(
+            "student_t_wild",
+            SYMMETRIC,
+            "Student-t steps with 1.2 to 2 degrees of freedom: the mean exists, "
+            "the variance is infinite.",
+            _student_t_params(1.2, 2.0, log_uniform=False),
+            lambda rng, params, count: rng.standard_t(params["df"], count),
+            state=lambda params: 6,
         ),
         Family(
             "skew_gamma",
@@ -202,6 +281,8 @@ FAMILIES = {
             _gamma_params,
             _gamma_draw,
             _gamma_median,
+            # A gamma density is log-concave from shape 1 upwards.
+            state=lambda params: 1 if params["shape"] >= 1 else 2,
         ),
         Family(
             "skew_two_point",
@@ -211,6 +292,9 @@ FAMILIES = {
             _two_point_params,
             _two_point_draw,
             _two_point_median,
+            # A short stretch of these draws is often one repeated value,
+            # and a constant context has no scale to measure errors in.
+            as_noise=False,
         ),
     )
 }

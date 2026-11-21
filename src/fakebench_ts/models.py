@@ -1,9 +1,21 @@
 """Forecasters: reference baselines, adapters for published models, and the runner.
 
 A forecaster is any callable ``forecast(contexts, horizon)`` that takes a list
-of equal-length 1-D float arrays and returns one point forecast per context,
-as an array of shape ``[len(contexts), horizon]``. The point forecast should
-be the model's median, because the benchmark scores absolute error.
+of equal-length 1-D float arrays and returns one forecast per context, either
+
+* point forecasts, shape ``[len(contexts), horizon]``, or
+* quantiles at ``QUANTILE_LEVELS`` (10% to 90%), shape
+  ``[len(contexts), 9, horizon]``; the 50% quantile is the point forecast.
+
+The point forecast should be the model's median, because the benchmark scores
+absolute error.
+
+A forecaster that can use covariates sets ``forecast.uses_covariates = True``
+and accepts two more keyword arguments, each None when there is none:
+``past_covariates`` of shape ``[len(contexts), count, context length]`` and
+``known_covariates`` of shape ``[len(contexts), count, context length +
+horizon]``. It is then asked for each series with covariates twice, with and
+without them.
 
 A factory builds a forecaster from keyword options. ``MODELS`` maps names to
 factories; ``load_factory`` also accepts ``path/to/file.py:factory`` or
@@ -20,25 +32,62 @@ from time import perf_counter
 import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
+from scipy.special import ndtri
 
-from .dataset import METADATA_KEY
-from .metrics import recent_slope
+from .dataset import METADATA_KEY, QUANTILE_LEVELS
+from .metrics import COVARIATE_SUFFIX, recent_slope
+
+LEVELS = np.array(QUANTILE_LEVELS)
+# How many standard deviations each quantile of a normal distribution is out.
+NORMAL_QUANTILES = ndtri(LEVELS)[:, None]
 
 # ---------------------------------------------------------------- baselines
 
 
 def naive():
-    """Repeat the last value. Optimal on the symmetric track."""
-    return lambda contexts, horizon: np.repeat(
-        [[c[-1]] for c in contexts], horizon, axis=1
-    )
+    """Repeat the last value, with the textbook random-walk bands around it.
+
+    Optimal on the symmetric track. The bands are normal with the spread of
+    the context's steps, widening with the square root of the horizon.
+    """
+
+    def forecast(contexts, horizon):
+        ahead = np.sqrt(np.arange(1, horizon + 1))
+        return np.array(
+            [
+                c[-1] + NORMAL_QUANTILES * np.sqrt(np.mean(np.diff(c) ** 2)) * ahead
+                for c in contexts
+            ]
+        )
+
+    return forecast
 
 
 def mean():
-    """Forecast the context mean: full reversion to the mean."""
-    return lambda contexts, horizon: np.repeat(
-        [[np.mean(c)] for c in contexts], horizon, axis=1
-    )
+    """Forecast the context mean, with normal bands of the context's spread."""
+
+    def forecast(contexts, horizon):
+        flat = np.ones(horizon)
+        return np.array(
+            [
+                np.mean(c)
+                + NORMAL_QUANTILES * np.std(c, ddof=1) * np.sqrt(1 + 1 / len(c)) * flat
+                for c in contexts
+            ]
+        )
+
+    return forecast
+
+
+def median():
+    """Forecast the context's own quantiles: assumes the values are plain noise."""
+
+    def forecast(contexts, horizon):
+        return np.array(
+            [np.repeat(np.quantile(c, LEVELS)[:, None], horizon, 1) for c in contexts]
+        )
+
+    return forecast
 
 
 def _line(last, slope, horizon):
@@ -78,6 +127,29 @@ def _device(device):
     return "cuda" if torch.cuda.is_available() else "cpu"
 
 
+def at_quantile_levels(values, levels):
+    """Quantiles [..., model levels] at `QUANTILE_LEVELS`, [..., 9].
+
+    A level the model has is taken as it is; one it lacks is interpolated
+    between its neighbours.
+    """
+    values, levels = np.asarray(values), np.asarray(levels, dtype=float)
+    picked = np.empty(values.shape[:-1] + (len(LEVELS),), dtype=values.dtype)
+    for position, level in enumerate(LEVELS):
+        exact = np.flatnonzero(np.abs(levels - level) < 1e-9)
+        if len(exact):
+            picked[..., position] = values[..., exact[0]]
+            continue
+        above = int(np.searchsorted(levels, level))
+        if above == 0 or above == len(levels):
+            raise ValueError(f"The model's quantiles {levels} do not reach {level}")
+        weight = (level - levels[above - 1]) / (levels[above] - levels[above - 1])
+        picked[..., position] = (1 - weight) * values[..., above - 1] + weight * values[
+            ..., above
+        ]
+    return picked
+
+
 def chronos2(
     model_id="amazon/chronos-2",
     revision=None,
@@ -85,7 +157,7 @@ def chronos2(
     batch_size=32,
     cache_dir=None,
 ):
-    """Chronos-2 (needs `chronos-forecasting` 2.x). Point forecast: median."""
+    """Chronos-2 (needs `chronos-forecasting` 2.x). Quantiles; uses covariates."""
     import torch
     from chronos import Chronos2Pipeline
 
@@ -97,23 +169,42 @@ def chronos2(
         cache_dir=cache_dir,
     )
 
-    def forecast(contexts, horizon):
+    def forecast(contexts, horizon, past_covariates=None, known_covariates=None):
+        inputs = []
+        for index, context in enumerate(contexts):
+            item = {"target": np.asarray(context, dtype=np.float32)}
+            past, future = {}, {}
+            if past_covariates is not None:
+                for number, values in enumerate(past_covariates[index]):
+                    past[f"past_{number}"] = np.asarray(values, dtype=np.float32)
+            if known_covariates is not None:
+                for number, values in enumerate(known_covariates[index]):
+                    values = np.asarray(values, dtype=np.float32)
+                    past[f"known_{number}"] = values[: len(context)]
+                    future[f"known_{number}"] = values[len(context) :]
+            if past:
+                item["past_covariates"] = past
+            if future:
+                item["future_covariates"] = future
+            inputs.append(item)
         quantiles, _ = pipeline.predict_quantiles(
-            [{"target": np.asarray(c, dtype=np.float32)} for c in contexts],
+            inputs,
             prediction_length=horizon,
-            quantile_levels=[0.5],
+            quantile_levels=list(QUANTILE_LEVELS),
             batch_size=int(batch_size),
             cross_learning=False,
         )
-        return np.stack([q[0, :, 0].float().cpu().numpy() for q in quantiles])
+        # Each element is [variate, step, level].
+        return np.stack([q[0].T.float().cpu().numpy() for q in quantiles])
 
+    forecast.uses_covariates = True
     return forecast
 
 
 def chronos_bolt(
     model_id="amazon/chronos-bolt-base", revision=None, device=None, cache_dir=None
 ):
-    """Chronos-Bolt (needs `chronos-forecasting`). Point forecast: median."""
+    """Chronos-Bolt (needs `chronos-forecasting`). Quantiles; no covariates."""
     import torch
     from chronos import BaseChronosPipeline
 
@@ -125,9 +216,10 @@ def chronos_bolt(
         quantiles, _ = pipeline.predict_quantiles(
             torch.tensor(np.asarray(contexts), dtype=torch.float32),
             prediction_length=horizon,
-            quantile_levels=[0.5],
+            quantile_levels=list(QUANTILE_LEVELS),
         )
-        return quantiles[:, :, 0].float().cpu().numpy()
+        # [series, step, level]
+        return quantiles.float().cpu().numpy().transpose(0, 2, 1)
 
     return forecast
 
@@ -139,7 +231,7 @@ def timestral(
     max_context=None,
     cache_dir=None,
 ):
-    """Timestral (needs the `timestral` package). Point forecast: median."""
+    """Timestral (needs the `timestral` package). Quantiles; uses covariates."""
     from timestral import TimestralForecaster
 
     forecaster = TimestralForecaster.from_pretrained(
@@ -150,19 +242,32 @@ def timestral(
         cache_dir=cache_dir,
     )
 
-    def forecast(contexts, horizon):
+    def forecast(contexts, horizon, past_covariates=None, known_covariates=None):
+        covariates = {
+            name: np.asarray(values, dtype=np.float32)
+            for name, values in (
+                ("past_covariates", past_covariates),
+                ("known_covariates", known_covariates),
+            )
+            if values is not None
+        }
         result = forecaster.forecast(
-            np.asarray(contexts, dtype=np.float32), prediction_length=horizon
+            np.asarray(contexts, dtype=np.float32),
+            prediction_length=horizon,
+            **covariates,
         )
-        median = np.asarray(result.median.float().cpu())
-        return median.reshape(len(contexts), horizon)
+        # [series, variate, step, level] for the one target variate.
+        quantiles = np.asarray(result.quantiles[:, 0].float().cpu())
+        return at_quantile_levels(quantiles, result.quantile_levels).transpose(0, 2, 1)
 
+    forecast.uses_covariates = True
     return forecast
 
 
 MODELS = {
     "naive": naive,
     "mean": mean,
+    "median": median,
     "drift": drift,
     "linear": linear,
     "seasonal_naive": seasonal_naive,
@@ -170,7 +275,7 @@ MODELS = {
     "chronos_bolt": chronos_bolt,
     "timestral": timestral,
 }
-BASELINES = ("naive", "mean", "drift", "linear", "seasonal_naive")
+BASELINES = ("naive", "mean", "median", "drift", "linear", "seasonal_naive")
 
 
 def load_factory(name):
@@ -197,50 +302,96 @@ def load_factory(name):
 # ------------------------------------------------------------------- runner
 
 
-def run_forecaster(forecaster, dataset, *, batch_size=64, limit=None, progress=None):
-    """Forecast every series from its context alone. Returns {series id: forecast}.
+def _stack(series, known_future, length):
+    """One role's covariates of a batch as [series, count, length], or None."""
+    rows = [
+        [c.values[:length] for c in s.covariates if c.known_future == known_future]
+        for s in series
+    ]
+    return np.array(rows, dtype=np.float32) if rows[0] else None
 
-    Series are sent in batches of one context length. `limit` keeps an evenly
-    spaced subset (for a quick trial); models then only compare on that subset.
+
+def run_forecaster(forecaster, dataset, *, batch_size=64, limit=None, progress=None):
+    """Forecast every series. Returns {series id: forecast}.
+
+    Each series is forecast from its context alone. A forecaster that uses
+    covariates also forecasts every series that has covariates a second time,
+    with them; that forecast is stored under the series id plus `+cov`.
+
+    Series are sent in batches of one context length (and, with covariates,
+    one number of covariates of each role). `limit` keeps an evenly spaced
+    subset (for a quick trial); models then only compare on that subset.
     """
     selected = list(dataset)
     if limit is not None and limit < len(selected):
         picks = np.linspace(0, len(selected) - 1, int(limit)).round().astype(int)
         selected = [selected[i] for i in sorted(set(picks))]
-    by_length = {}
+    horizon = dataset.horizon
+    groups = {}
     for series in selected:
-        by_length.setdefault(series.context_length, []).append(series)
+        groups.setdefault((series.context_length, None), []).append(series)
+    if getattr(forecaster, "uses_covariates", False):
+        for series in selected:
+            if series.covariates:
+                known = sum(c.known_future for c in series.covariates)
+                key = (series.context_length, len(series.covariates) - known, known)
+                groups.setdefault(key, []).append(series)
+    total = sum(len(group) for group in groups.values())
+    shapes = {(horizon,), (len(QUANTILE_LEVELS), horizon)}
     forecasts, done = {}, 0
-    for group in by_length.values():
+    for (length, *given), group in groups.items():
         for start in range(0, len(group), batch_size):
             batch = group[start : start + batch_size]
             # A copy, so a model cannot change the data it is scored against.
             contexts = [series.context.copy() for series in batch]
-            output = np.asarray(forecaster(contexts, dataset.horizon), dtype=float)
-            if output.shape != (len(batch), dataset.horizon):
+            if given == [None]:
+                output, suffix = forecaster(contexts, horizon), ""
+            else:
+                output = forecaster(
+                    contexts,
+                    horizon,
+                    past_covariates=_stack(batch, False, length),
+                    known_covariates=_stack(batch, True, length + horizon),
+                )
+                suffix = COVARIATE_SUFFIX
+            output = np.asarray(output)
+            if output.dtype != np.float32:
+                output = output.astype(float)
+            if len(output) != len(batch) or output.shape[1:] not in shapes:
                 raise ValueError(
                     f"The forecaster returned shape {output.shape}; expected "
-                    f"{(len(batch), dataset.horizon)}"
+                    f"{(len(batch), horizon)} or "
+                    f"{(len(batch), len(QUANTILE_LEVELS), horizon)}"
                 )
             if not np.isfinite(output).all():
                 raise ValueError("The forecaster returned values that are not finite")
-            forecasts.update(zip((s.series_id for s in batch), output))
+            forecasts.update(zip((s.series_id + suffix for s in batch), output))
             done += len(batch)
             if progress:
-                progress(done, len(selected))
+                progress(done, total)
+    if len({forecast.ndim for forecast in forecasts.values()}) > 1:
+        raise ValueError("The forecaster returned quantiles for some series only")
     return forecasts
 
 
 def save_forecasts(forecasts, path, *, model, dataset, details=None):
+    """Write forecasts with the precision the model gave them (32 or 64 bit)."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
+    values = list(forecasts.values())
+    single = all(forecast.dtype == np.float32 for forecast in values)
     table = pa.table(
         {
             "series_id": list(forecasts),
-            "forecast": pa.array(list(forecasts.values()), pa.list_(pa.float64())),
+            "forecast": pa.array(
+                [forecast.ravel() for forecast in values],
+                pa.list_(pa.float32() if single else pa.float64()),
+            ),
         }
     )
     metadata = {"model": model, "dataset_sha256": dataset.sha256, **(details or {})}
+    if values and values[0].ndim == 2:
+        metadata["quantile_levels"] = list(QUANTILE_LEVELS)
     pq.write_table(
         table.replace_schema_metadata({METADATA_KEY: json.dumps(metadata)}), path
     )
@@ -252,12 +403,16 @@ def load_forecasts(path):
     table = pq.read_table(path)
     metadata = json.loads((table.schema.metadata or {}).get(METADATA_KEY, b"{}"))
     metadata.setdefault("model", Path(path).stem)
-    forecasts = dict(
-        zip(
-            table.column("series_id").to_pylist(),
-            (np.asarray(f) for f in table.column("forecast").to_pylist()),
-        )
-    )
+    levels = metadata.get("quantile_levels")
+    if levels is not None and tuple(levels) != QUANTILE_LEVELS:
+        raise ValueError(f"{path} has quantiles at {levels}, not {QUANTILE_LEVELS}")
+    column = table.column("forecast").combine_chunks()
+    flat = column.values.to_numpy(zero_copy_only=False)
+    offsets = column.offsets.to_numpy()
+    forecasts = {}
+    for index, series_id in enumerate(table.column("series_id").to_pylist()):
+        forecast = flat[offsets[index] : offsets[index + 1]]
+        forecasts[series_id] = forecast.reshape(len(levels), -1) if levels else forecast
     return metadata, forecasts
 
 
