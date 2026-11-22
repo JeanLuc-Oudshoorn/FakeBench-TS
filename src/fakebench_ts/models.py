@@ -264,6 +264,89 @@ def timestral(
     return forecast
 
 
+def timeh2o(
+    model_id="h2oai/timeh2o-v1",
+    revision=None,
+    device=None,
+    batch_size=64,
+    cache_dir=None,
+):
+    """TimeH2O (needs `h2ofm` and a Hugging Face login: the weights are gated).
+
+    Quantiles. Of the covariates it uses only those known into the future.
+    """
+    from h2ofm import TimeH2O
+
+    model = TimeH2O.from_pretrained(
+        model_id,
+        revision=revision,
+        device=_device(device),
+        cache_dir=cache_dir,
+        batch_size=int(batch_size),
+    )
+
+    def forecast(contexts, horizon, past_covariates=None, known_covariates=None):
+        results = model.forecast_many(
+            np.asarray(contexts, dtype=np.float32),
+            horizon,
+            future_covariates=None
+            if known_covariates is None
+            else np.asarray(known_covariates, dtype=np.float32),
+            quantile_levels=list(QUANTILE_LEVELS),
+        )
+        # Each result is [step, level].
+        return np.stack([result.quantiles.T for result in results])
+
+    forecast.uses_covariates = True
+    return forecast
+
+
+def timesfm(
+    model_id="google/timesfm-3.0-pytorch",
+    revision=None,
+    device=None,
+    batch_size=32,
+    cache_dir=None,
+):
+    """TimesFM 3.0 (needs the `timesfm` package, 3.x). Quantiles; uses covariates.
+
+    Each forecast is averaged with that of the mirrored series, the setting
+    its authors benchmark with. Forecasts are not clamped at zero.
+    """
+    from timesfm3 import TimesFM3Forecaster
+
+    forecaster = TimesFM3Forecaster.from_pretrained(
+        model_id,
+        device=_device(device),
+        revision=revision,
+        cache_dir=cache_dir,
+        per_core_batch_size=int(batch_size),
+    )
+
+    def forecast(contexts, horizon, past_covariates=None, known_covariates=None):
+        covariates = {
+            name: list(np.asarray(values, dtype=np.float32))
+            for name, values in (
+                ("past_only_covariates", past_covariates),
+                ("past_future_covariates", known_covariates),
+            )
+            if values is not None
+        }
+        results = forecaster.predict_batch(
+            [np.asarray(context, dtype=np.float32) for context in contexts],
+            horizon,
+            return_quantiles=True,
+            use_symmetric_averaging=True,
+            **covariates,
+        )
+        # Each result is [step, level].
+        levels = forecaster.config.quantiles
+        return np.stack([at_quantile_levels(r.quantiles, levels).T for r in results])
+
+    forecast.uses_covariates = True
+    return forecast
+
+
 MODELS = {
     "naive": naive,
     "mean": mean,
@@ -274,6 +357,8 @@ MODELS = {
     "chronos2": chronos2,
     "chronos_bolt": chronos_bolt,
     "timestral": timestral,
+    "timeh2o": timeh2o,
+    "timesfm": timesfm,
 }
 BASELINES = ("naive", "mean", "median", "drift", "linear", "seasonal_naive")
 
