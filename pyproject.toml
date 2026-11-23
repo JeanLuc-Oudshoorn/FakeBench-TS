@@ -20,7 +20,6 @@ dependencies = [
 plots = ["matplotlib>=3.8"]
 chronos = ["chronos-forecasting>=2.0"]
 timeh2o = ["h2ofm>=0.43"]
-timesfm = ["timesfm>=3.0"]
 
 [project.scripts]
 fakebench-ts = "fakebench_ts.cli:main"

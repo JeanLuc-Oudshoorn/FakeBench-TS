@@ -222,9 +222,8 @@ minutes on one processor core and writes a file of 128 MB.
 `data/fakebench_v2/results/`. `run --limit 100` forecasts an even subset for a
 quick trial.
 
-Built-in adapters: `chronos2`, `chronos_bolt`, `timestral`, `timeh2o`, `timesfm`.
-They need the model's own package (`chronos-forecasting`, `timestral`, `h2ofm`,
-`timesfm`). TimeH2O's
+Built-in adapters: `chronos2`, `chronos_bolt`, `timestral`, `timeh2o`. They need
+the model's own package (`chronos-forecasting`, `timestral`, `h2ofm`). TimeH2O's
 weights are gated: accept the conditions on its Hugging Face page and log in
 (`hf auth login`) first. Pass options such as
 `model_id`, `revision`, `device` and `cache_dir` with `--option key=value`.
