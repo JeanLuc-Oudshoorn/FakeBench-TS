@@ -7,8 +7,10 @@ of equal-length 1-D float arrays and returns one forecast per context, either
 * quantiles at ``QUANTILE_LEVELS`` (10% to 90%), shape
   ``[len(contexts), 9, horizon]``; the 50% quantile is the point forecast.
 
-The point forecast should be the model's median, because the benchmark scores
-absolute error.
+The headline scores squared error, whose best forecast is the mean of the
+future. A forecaster that returns point forecasts should return its mean. One
+that returns quantiles is scored on its 50% quantile; for symmetric steps
+that is the same thing.
 
 A forecaster that can use covariates sets ``forecast.uses_covariates = True``
 and accepts two more keyword arguments, each None when there is none:
@@ -25,6 +27,7 @@ factories; ``load_factory`` also accepts ``path/to/file.py:factory`` or
 import importlib
 import importlib.util
 import json
+import platform
 import sys
 from pathlib import Path
 from time import perf_counter
@@ -40,6 +43,8 @@ from .metrics import COVARIATE_SUFFIX, recent_slope
 LEVELS = np.array(QUANTILE_LEVELS)
 # How many standard deviations each quantile of a normal distribution is out.
 NORMAL_QUANTILES = ndtri(LEVELS)[:, None]
+# Single forecasts timed per model (see `measure_latency`).
+LATENCY_REQUESTS = 200
 
 # ---------------------------------------------------------------- baselines
 
@@ -47,8 +52,8 @@ NORMAL_QUANTILES = ndtri(LEVELS)[:, None]
 def naive():
     """Repeat the last value, with the textbook random-walk bands around it.
 
-    Optimal on the symmetric track. The bands are normal with the spread of
-    the context's steps, widening with the square root of the horizon.
+    The best point forecast of every series. The bands are normal with the
+    spread of the context's steps, widening with the square root of the horizon.
     """
 
     def forecast(contexts, horizon):
@@ -80,7 +85,7 @@ def mean():
 
 
 def median():
-    """Forecast the context's own quantiles: assumes the values are plain noise."""
+    """Forecast the context's own quantiles: as if the values were plain noise."""
 
     def forecast(contexts, horizon):
         return np.array(
@@ -454,7 +459,62 @@ def load_forecasts(path):
     return metadata, forecasts
 
 
-def timed_run(forecaster, dataset, **options):
+def measure_latency(forecaster, dataset, *, requests=LATENCY_REQUESTS):
+    """Time single forecasts: one series, no covariates, the whole horizon.
+
+    `requests` series are taken evenly from every context length and forecast
+    one at a time, after one call that is not counted (the first call of a
+    model is often much slower). The time is that of the forecaster as it is
+    called here: from contexts in memory to forecasts in memory, on whatever
+    hardware it runs on. Returns None when `requests` is 0.
+    """
+    lengths = sorted({series.context_length for series in dataset})
+    chosen = []
+    for length in lengths:
+        group = [series for series in dataset if series.context_length == length]
+        count = min(len(group), max(1, requests // len(lengths)))
+        picks = np.linspace(0, len(group) - 1, count).round().astype(int)
+        chosen += [group[i] for i in sorted(set(picks))]
+    if not requests or not chosen:
+        return None
+    forecaster([chosen[0].context.copy()], dataset.horizon)
+    rows = []
+    for series in chosen:
+        context = [series.context.copy()]
+        started = perf_counter()
+        forecaster(context, dataset.horizon)
+        rows.append((series.context_length, 1000 * (perf_counter() - started)))
+    times = np.array([row[1] for row in rows])
+    return {
+        "unit": "milliseconds for one forecast of one series without "
+        "covariates, one request at a time",
+        "requests": len(rows),
+        "median_ms": float(np.median(times)),
+        "p95_ms": float(np.percentile(times, 95)),
+        "by_context_length": {
+            str(length): float(np.median([t for n, t in rows if n == length]))
+            for length in lengths
+        },
+        "machine": platform.processor() or platform.machine(),
+    }
+
+
+def timed_run(forecaster, dataset, *, latency_requests=LATENCY_REQUESTS, **options):
+    """Forecast every series, and time the model.
+
+    Returns (forecasts, timing). `timing` holds the seconds the batched run
+    took, the series it forecast per second, and under "latency" the time of
+    single forecasts (see `measure_latency`).
+    """
     started = perf_counter()
     forecasts = run_forecaster(forecaster, dataset, **options)
-    return forecasts, perf_counter() - started
+    seconds = perf_counter() - started
+    timing = {
+        "seconds": seconds,
+        "forecasts_per_second": len(forecasts) / seconds if seconds > 0 else None,
+        "batch_size": options.get("batch_size", 64),
+    }
+    latency = measure_latency(forecaster, dataset, requests=latency_requests)
+    if latency is not None:
+        timing["latency"] = latency
+    return forecasts, timing

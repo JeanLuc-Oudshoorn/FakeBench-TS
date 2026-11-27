@@ -23,14 +23,9 @@ METADATA_KEY = b"fakebench_ts"
 # The quantiles a probabilistic forecast is scored at.
 QUANTILE_LEVELS = (0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9)
 MEDIAN = QUANTILE_LEVELS.index(0.5)
-# A walk adds up its draws; noise is the draws themselves around a fixed level.
-WALK, NOISE = "walk", "noise"
-NOISE_TRACK = "noise"
 # Fields added after v1, with the values that give a dataset of the v1 kind.
 # They are left out of a stored spec at these values, so v1 files stay valid.
 LATER_FIELDS = {
-    "processes": {WALK: 1.0},
-    "noise_families": {},
     "dynamic_volatility": 0.0,
     "covariate_rate": 0.0,
     "quantile_paths": 0,
@@ -45,7 +40,7 @@ class Spec:
     seed: int = 20261120
     horizon: int = 112
     context_lengths: tuple = (128, 512, 2048)
-    # Series per context length for a family of weight 1 and a process of share 1.
+    # Series per context length for a family of weight 1.
     series_per_weight: int = 50
     families: dict = field(
         default_factory=lambda: {
@@ -63,14 +58,10 @@ class Spec:
     )
     # The size of a step is 10 ** uniform(low, high).
     log10_scale: tuple = (-2.0, 3.0)
-    # Half the series start (walk) or sit (noise) at zero; the others this
-    # many step sizes (standard deviation) away from it.
+    # Half the series start at zero; the others this many step sizes
+    # (standard deviation) away from it.
     offset_probability: float = 0.5
     offset_sd: float = 100.0
-    # Process -> share of `series_per_weight`.
-    processes: dict = field(default_factory=lambda: dict(LATER_FIELDS["processes"]))
-    # Family weights of the noise series, where they differ from `families`.
-    noise_families: dict = field(default_factory=dict)
     # Share of each symmetric family's series whose step size changes over time.
     dynamic_volatility: float = 0.0
     # Mean of the Poisson number of meaningless covariates per series.
@@ -79,21 +70,9 @@ class Spec:
     quantile_paths: int = 0
 
     def __post_init__(self):
-        named = set(self.families) | set(self.noise_families)
-        unknown = sorted(named - set(FAMILIES))
+        unknown = sorted(set(self.families) - set(FAMILIES))
         if unknown:
             raise ValueError(f"Unknown families {unknown}; known: {sorted(FAMILIES)}")
-        if set(self.processes) - {WALK, NOISE}:
-            raise ValueError(f"Processes must be among {WALK!r} and {NOISE!r}")
-        unfit = [
-            name
-            for name in (self.weights(NOISE) if NOISE in self.processes else ())
-            if not FAMILIES[name].as_noise
-        ]
-        if unfit:
-            raise ValueError(
-                f"{unfit} cannot be noise series; give `noise_families` without them"
-            )
         if self.horizon < 2 or min(self.context_lengths) < 3:
             raise ValueError("Need a horizon of at least 2 and contexts of at least 3")
 
@@ -104,12 +83,6 @@ class Spec:
             if key in values:
                 values[key] = tuple(values[key])
         return cls(**values)
-
-    def weights(self, process):
-        """Family -> weight for the series of one process."""
-        if process == NOISE and self.noise_families:
-            return self.noise_families
-        return self.families
 
     def to_dict(self):
         values = asdict(self)
@@ -123,50 +96,43 @@ class Spec:
 
 SPECS = {
     "v1": Spec(),
-    "v2": Spec(
-        name="v2",
-        seed=20261121,
+    # 10,000 random walks: 5,000 with symmetric steps, 5,000 with skewed
+    # steps. Every family has a finite variance, so squared error is defined
+    # and the last value is the best forecast of every series.
+    "v3": Spec(
+        name="v3",
+        seed=20261127,
         context_lengths=(32, 128, 512, 2048),
-        series_per_weight=100,
-        # Weights add up to 25: with four context lengths, 10,000 series.
+        series_per_weight=25,
+        # The symmetric weights add up to 50, the skewed ones too: with four
+        # context lengths, 5,000 series each.
         families={
-            "normal": 1,
-            "logistic": 1,
-            "uniform": 1,
-            "rademacher": 1,
-            "laplace": 2,
-            "jump_mixture": 2,
-            "stretched_exponential": 3,
-            "sign_lognormal": 3,
-            "student_t": 3,
-            "student_t_heavy": 2,
-            "student_t_wild": 2,
-            "skew_gamma": 2,
-            "skew_two_point": 2,
-        },
-        processes={WALK: 0.7, NOISE: 0.3},
-        # The same weights, with the two-point family's share given to the
-        # other skewed family: as noise it would give constant contexts.
-        noise_families={
-            "normal": 1,
-            "logistic": 1,
-            "uniform": 1,
-            "rademacher": 1,
-            "laplace": 2,
-            "jump_mixture": 2,
-            "stretched_exponential": 3,
-            "sign_lognormal": 3,
-            "student_t": 3,
-            "student_t_heavy": 2,
-            "student_t_wild": 2,
-            "skew_gamma": 4,
+            "normal": 4,
+            "logistic": 3,
+            "uniform": 3,
+            "arcsine": 3,
+            "rademacher": 3,
+            "lazy_grid": 3,
+            "skellam": 3,
+            "bimodal": 3,
+            "laplace": 4,
+            "jump_mixture": 5,
+            "stretched_exponential": 5,
+            "sign_lognormal": 5,
+            "student_t": 6,
+            "skew_gamma": 10,
+            "skew_two_point": 8,
+            "skew_poisson": 8,
+            "skew_negative_binomial": 8,
+            "skew_inverse_gaussian": 8,
+            "skew_jump": 8,
         },
         dynamic_volatility=0.3,
         covariate_rate=1.3,
         quantile_paths=4000,
     ),
 }
-DEFAULT_SPEC = "v2"
+DEFAULT_SPEC = "v3"
 REFERENCE_FOLDER = Path(__file__).parent / "reference"
 # Windows and Linux round a few logarithms differently, which moves some
 # values by about 1e-13 of a step. Anything beyond this is different data.
@@ -182,14 +148,14 @@ class Series:
     family: str
     context: np.ndarray
     future: np.ndarray
-    # Median of (future value - last context value) for each forecast step:
-    # the forecast that minimises expected absolute error is last + this.
-    optimal_offset: np.ndarray
+    # Median of (future value - last context value) for each forecast step.
+    # Zero for symmetric steps. The mean of the same difference is always
+    # zero: that is what makes the last value the best forecast.
+    median_offset: np.ndarray
     scale: float
-    # Where a walk starts, or the level noise sits at.
+    # Where the walk starts.
     start: float
     params: dict
-    process: str = WALK
     covariates: tuple = ()
     # True quantiles of (future value - last context value), [level, step],
     # for someone who knows the generating process and its current state.
@@ -205,15 +171,24 @@ class Series:
 
     @property
     def optimal_forecast(self):
-        return self.context[-1] + self.optimal_offset
+        """The mean of every future value: the last observed value.
+
+        No forecast has a lower expected squared error.
+        """
+        return np.full(len(self.future), self.context[-1])
+
+    @property
+    def median_forecast(self):
+        """The median of every future value, exact; best under absolute error."""
+        return self.context[-1] + self.median_offset
 
     @property
     def quantile_forecast(self):
-        """The true quantiles [level, step]; its median is the optimal forecast."""
+        """The true quantiles [level, step]; its 50% row is the exact median."""
         if self.quantile_offset is None:
             return None
         quantiles = self.context[-1] + self.quantile_offset.astype(float)
-        quantiles[MEDIAN] = self.optimal_forecast
+        quantiles[MEDIAN] = self.median_forecast
         return quantiles
 
     @property
@@ -243,42 +218,34 @@ class Dataset:
         return self.spec["horizon"]
 
 
-def _count(spec, family_name, process):
-    exact = spec.weights(process)[family_name] * spec.series_per_weight
-    return math.ceil(round(exact * spec.processes[process], 6))
+def _count(spec, family_name):
+    return math.ceil(round(spec.families[family_name] * spec.series_per_weight, 6))
 
 
-def _dynamic_count(spec, family_name, process):
+def _dynamic_count(spec, family_name):
     if FAMILIES[family_name].track != SYMMETRIC:
         # With skewed steps the median of the coming steps would depend on
-        # the unknown future volatility, so the optimum would not be exact.
+        # the unknown future volatility, so it would not be exact.
         return 0
-    return round(spec.dynamic_volatility * _count(spec, family_name, process))
+    return round(spec.dynamic_volatility * _count(spec, family_name))
 
 
 def series_plan(spec):
-    """Every series of a spec as (process, family, context length, replicate)."""
-    for process in spec.processes:
-        for family_name in spec.weights(process):
-            for context_length in spec.context_lengths:
-                for replicate in range(_count(spec, family_name, process)):
-                    yield process, family_name, context_length, replicate
+    """Every series of a spec as (family, context length, replicate)."""
+    for family_name in spec.families:
+        for context_length in spec.context_lengths:
+            for replicate in range(_count(spec, family_name)):
+                yield family_name, context_length, replicate
 
 
-def _true_quantiles(rng, spec, family, params, process, volatility, state):
-    """Quantiles [level, step] of the coming values at scale 1, by simulation.
+def _true_quantiles(rng, spec, family, params, volatility, state):
+    """Quantiles [level, step] of the sum of the coming steps at scale 1.
 
-    Walk: of the sum of the coming steps. Noise: of each coming draw. The
-    simulation continues the volatility from its state at the forecast origin.
+    By simulation, which continues the volatility from its state at the
+    forecast origin.
     """
     paths, horizon = spec.quantile_paths, spec.horizon
     symmetric = family.track == SYMMETRIC
-    if process == NOISE and volatility is None:
-        # Every step ahead has the same distribution.
-        draws = family.draw(rng, params, 50 * paths)
-        if symmetric:
-            draws = np.concatenate([draws, -draws])
-        return np.repeat(np.quantile(draws, QUANTILE_LEVELS)[:, None], horizon, axis=1)
     if not symmetric:
         paths *= 2  # symmetric families get their second half by mirroring
     moves = family.draw(rng, params, paths * horizon).reshape(paths, horizon)
@@ -289,19 +256,16 @@ def _true_quantiles(rng, spec, family, params, process, volatility, state):
                 0
             ]
         )
-    if process == WALK:
-        moves = np.cumsum(moves, axis=1)
+    moves = np.cumsum(moves, axis=1)
     if symmetric:
         moves = np.concatenate([moves, -moves])
     return np.quantile(moves, QUANTILE_LEVELS, axis=0)
 
 
-def generate_series(spec, family_name, context_length, replicate, process=WALK):
-    """One series. Its values depend only on the seed and the arguments."""
+def generate_series(spec, family_name, context_length, replicate):
+    """One random walk. Its values depend only on the seed and the arguments."""
     family = FAMILIES[family_name]
     key = (zlib.crc32(family_name.encode()), context_length, replicate)
-    if process != WALK:
-        key = (zlib.crc32(process.encode()), *key)
 
     def stream(*purpose):
         # Volatility, covariates and quantiles have streams of their own, so
@@ -314,12 +278,11 @@ def generate_series(spec, family_name, context_length, replicate, process=WALK):
     scale = 10.0 ** rng.uniform(*spec.log10_scale)
     offset = rng.standard_normal() * spec.offset_sd
     start = scale * offset if rng.random() < spec.offset_probability else 0.0
-    walk = process == WALK
-    # A walk's first value is its start, so its context holds one draw fewer.
-    past = context_length - 1 if walk else context_length
+    # The first value is the start, so the context holds one draw fewer.
+    past = context_length - 1
     draws = family.draw(rng, params, past + spec.horizon)
     volatility = state = None
-    if replicate < _dynamic_count(spec, family_name, process):
+    if replicate < _dynamic_count(spec, family_name):
         volatility_rng = stream(1)
         volatility = sample_volatility(volatility_rng)
         before, state = volatility_paths(volatility_rng, volatility, past)
@@ -329,16 +292,9 @@ def generate_series(spec, family_name, context_length, replicate, process=WALK):
         draws = draws * np.concatenate([before[0], after[0]])
         params = {**params, "volatility": volatility}
     steps = scale * draws
-    if walk:
-        values = start + np.concatenate([[0.0], np.cumsum(steps)])
-        optimal_offset = scale * family.median_of_sum(params, spec.horizon)
-    else:
-        values = start + steps
-        centre = start + scale * family.median_of_sum(params, 1)[0]
-        optimal_offset = np.full(spec.horizon, centre - values[context_length - 1])
+    values = start + np.concatenate([[0.0], np.cumsum(steps)])
+    median_offset = scale * family.median_of_sum(params, spec.horizon)
     context, future = values[:context_length], values[context_length:]
-    if not np.any(np.diff(context)):
-        raise ValueError(f"The context of a {family_name} {process} series is constant")
     covariates = ()
     if spec.covariate_rate:
         covariates = generate_covariates(
@@ -347,23 +303,19 @@ def generate_series(spec, family_name, context_length, replicate, process=WALK):
     quantile_offset = None
     if spec.quantile_paths:
         quantiles = scale * _true_quantiles(
-            stream(3), spec, family, params, process, volatility, state
+            stream(3), spec, family, params, volatility, state
         )
-        if not walk:
-            quantiles += start - context[-1]
         quantile_offset = quantiles.astype(np.float32)
-    name = f"{family_name}/c{context_length:04d}/{replicate:04d}"
     return Series(
-        series_id=name if walk else f"{process}/{name}",
-        track=family.track if walk else NOISE_TRACK,
+        series_id=f"{family_name}/c{context_length:04d}/{replicate:04d}",
+        track=family.track,
         family=family_name,
         context=context,
         future=future,
-        optimal_offset=optimal_offset,
+        median_offset=median_offset,
         scale=scale,
         start=start,
         params=params,
-        process=process,
         covariates=covariates,
         quantile_offset=quantile_offset,
     )
@@ -373,7 +325,7 @@ def checksum(series):
     digest = hashlib.sha256()
     for item in series:
         digest.update(item.series_id.encode())
-        for values in (item.context, item.future, item.optimal_offset):
+        for values in (item.context, item.future, item.median_offset):
             digest.update(np.ascontiguousarray(values, dtype="<f8").tobytes())
         for covariate in item.covariates:
             digest.update(f"{covariate.kind}:{int(covariate.known_future)}".encode())
@@ -388,10 +340,8 @@ def generate_dataset(spec=None, progress=None):
     spec = SPECS[DEFAULT_SPEC] if spec is None else spec
     plan = list(series_plan(spec))
     series = []
-    for process, family_name, context_length, replicate in plan:
-        series.append(
-            generate_series(spec, family_name, context_length, replicate, process)
-        )
+    for family_name, context_length, replicate in plan:
+        series.append(generate_series(spec, family_name, context_length, replicate))
         if progress:
             progress(len(series), len(plan))
     return Dataset(spec.to_dict(), series, checksum(series))
@@ -401,7 +351,8 @@ def _fingerprint(series):
     """A few numbers per series that move if anything in the series does."""
     values = {
         "last_value": float(series.future[-1]),
-        "last_optimal_offset": float(series.optimal_offset[-1]),
+        # The name under which the median was recorded for v1.
+        "last_optimal_offset": float(series.median_offset[-1]),
     }
     if series.covariates:
         values["covariate_sum"] = float(
@@ -493,14 +444,14 @@ def save_dataset(dataset, path):
         "series_id": [s.series_id for s in dataset],
         "track": [s.track for s in dataset],
         "family": [s.family for s in dataset],
-        "process": [s.process for s in dataset],
         "context_length": pa.array([s.context_length for s in dataset], pa.int32()),
         "scale": [s.scale for s in dataset],
         "start": [s.start for s in dataset],
         "params": [json.dumps(s.params) for s in dataset],
         "context": pa.array([s.context for s in dataset], floats),
         "future": pa.array([s.future for s in dataset], floats),
-        "optimal_offset": pa.array([s.optimal_offset for s in dataset], floats),
+        # The column keeps the name it has in the published v1 file.
+        "optimal_offset": pa.array([s.median_offset for s in dataset], floats),
     }
     if any(s.covariates for s in dataset):
         # Each series' covariates end to end, and what each one is.
@@ -570,7 +521,11 @@ def load_dataset(path):
         name: _float_lists(table.column(name))
         for name in ("context", "future", "optimal_offset")
     }
-    process = table.column("process").to_pylist() if "process" in names else None
+    if "process" in names and set(table.column("process").to_pylist()) != {"walk"}:
+        raise ValueError(
+            f"{path} holds noise series, which this version no longer scores; "
+            "use fakebench-ts 0.2 for it"
+        )
     covariates = [()] * rows
     if "covariates" in names:
         covariates = [
@@ -594,11 +549,10 @@ def load_dataset(path):
             family=plain["family"][i],
             context=lists["context"][i],
             future=lists["future"][i],
-            optimal_offset=lists["optimal_offset"][i],
+            median_offset=lists["optimal_offset"][i],
             scale=plain["scale"][i],
             start=plain["start"][i],
             params=json.loads(plain["params"][i]),
-            process=process[i] if process else WALK,
             covariates=covariates[i],
             quantile_offset=quantiles[i],
         )

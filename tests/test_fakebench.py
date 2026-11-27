@@ -28,15 +28,14 @@ from fakebench_ts import (  # noqa: E402
 )
 from fakebench_ts.cli import main  # noqa: E402
 from fakebench_ts.dataset import (  # noqa: E402
-    NOISE,
     SPECS,
-    WALK,
     generate_series,
     matches_reference,
     reference_differences,
     series_plan,
 )
 from fakebench_ts.distributions import SKEWED, SYMMETRIC  # noqa: E402
+from fakebench_ts.metrics import ALL, TRUE_MEDIAN  # noqa: E402
 from fakebench_ts.models import at_quantile_levels  # noqa: E402
 from fakebench_ts.processes import (  # noqa: E402
     COVARIATE_KINDS,
@@ -45,9 +44,9 @@ from fakebench_ts.processes import (  # noqa: E402
 )
 
 SMALL = Spec(name="small", seed=3, context_lengths=(160, 400), series_per_weight=20)
-# The current built-in spec at a tenth of its size.
-SMALL2 = dataclasses.replace(
-    SPECS["v2"], name="small2", series_per_weight=10, quantile_paths=300
+# The current built-in spec at a small part of its size: 800 series.
+SMALL3 = dataclasses.replace(
+    SPECS["v3"], name="small3", series_per_weight=2, quantile_paths=300
 )
 NORMAL = np.array(
     [-1.2816, -0.8416, -0.5244, -0.2533, 0, 0.2533, 0.5244, 0.8416, 1.2816]
@@ -158,14 +157,17 @@ class Data(unittest.TestCase):
         for series in self.dataset:
             self.assertIn(series.context_length, (160, 400))
             self.assertEqual(series.future.shape, (112,))
-            self.assertEqual(series.optimal_offset.shape, (112,))
+            self.assertEqual(series.median_offset.shape, (112,))
             self.assertTrue(np.isfinite(series.context).all())
             self.assertEqual(series.context[0], series.start)
-            self.assertEqual(series.process, WALK)
             self.assertEqual(series.covariates, ())
             self.assertIsNone(series.quantile_forecast)
+            # The best forecast is the last value, whatever the steps look like.
+            self.assertTrue((series.optimal_forecast == series.context[-1]).all())
             if series.track == SYMMETRIC:
-                self.assertTrue((series.optimal_offset == 0).all())
+                self.assertTrue((series.median_offset == 0).all())
+            else:
+                self.assertTrue((series.median_offset != 0).any())
 
     def test_file_round_trip_is_exact(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -180,22 +182,36 @@ class Data(unittest.TestCase):
         # but this test pins the versions the benchmark is developed on.
         self.assertIs(matches_reference(generate_dataset(SPECS["v1"])), True)
 
-    def test_v2_produces_its_reference_data(self):
+    def test_v3_produces_its_reference_data(self):
         # The whole dataset takes minutes to generate; every 53rd series
-        # covers every process, family and context length.
-        spec = SPECS["v2"]
+        # covers every family and context length.
+        spec = SPECS["v3"]
         plan = list(series_plan(spec))
         self.assertEqual(len(plan), 10_000)
+        tracks = [FAMILIES[family].track for family, _, _ in plan]
+        self.assertEqual(tracks.count(SYMMETRIC), 5_000)
+        self.assertEqual(tracks.count(SKEWED), 5_000)
         sample = [
-            generate_series(spec, family, context_length, replicate, process)
-            for process, family, context_length, replicate in plan[::53]
+            generate_series(spec, family, context_length, replicate)
+            for family, context_length, replicate in plan[::53]
         ]
-        self.assertEqual(reference_differences("v2", sample), [])
+        self.assertEqual({s.family for s in sample}, set(spec.families))
+        self.assertEqual(reference_differences("v3", sample), [])
         with_covariates = next(s for s in sample if s.covariates)
         with_covariates.covariates[0].values[0] += 1.0
         self.assertEqual(
-            reference_differences("v2", sample), [with_covariates.series_id]
+            reference_differences("v3", sample), [with_covariates.series_id]
         )
+
+    def test_squared_error_is_defined_for_every_family_of_v3(self):
+        # A finite variance is what makes the last value the best forecast
+        # under squared error; the wild families are left out for that reason.
+        rng = np.random.default_rng(6)
+        for name in SPECS["v3"].families:
+            for _ in range(200):
+                params = FAMILIES[name].sample_params(rng)
+                self.assertIsNotNone(params["std"], name)
+                self.assertLess(FAMILIES[name].state(params), 6)
 
     def test_the_dataset_in_the_repository_is_the_reference_data(self):
         path = Path(__file__).resolve().parents[1] / "data" / "fakebench_v1.parquet"
@@ -211,63 +227,62 @@ class Data(unittest.TestCase):
         self.assertIs(matches_reference(changed), False)
 
 
-class SecondVersion(unittest.TestCase):
-    """Noise, changing volatility, covariates and true quantiles."""
+class ThirdVersion(unittest.TestCase):
+    """Symmetric and skewed walks, changing volatility, covariates, true quantiles."""
 
     @classmethod
     def setUpClass(cls):
-        cls.dataset = generate_dataset(SMALL2)
+        cls.dataset = generate_dataset(SMALL3)
 
     def test_counts(self):
-        self.assertEqual(len(self.dataset), 1000)
-        processes = [s.process for s in self.dataset]
-        self.assertEqual(processes.count(WALK), 700)
-        self.assertEqual(processes.count(NOISE), 300)
+        self.assertEqual(len(self.dataset), 800)
+        tracks = [s.track for s in self.dataset]
+        self.assertEqual(tracks.count(SYMMETRIC), 400)
+        self.assertEqual(tracks.count(SKEWED), 400)
         lengths = [s.context_length for s in self.dataset]
         self.assertEqual(
             {n: lengths.count(n) for n in set(lengths)},
-            dict.fromkeys((32, 128, 512, 2048), 250),
+            dict.fromkeys((32, 128, 512, 2048), 200),
         )
-        self.assertEqual({s.state for s in self.dataset}, set(STATES))
-        self.assertEqual({s.track for s in self.dataset}, {SYMMETRIC, SKEWED, "noise"})
+        # Every state but the wild one, which has no variance.
+        self.assertEqual({s.state for s in self.dataset}, set(STATES) - {6})
 
-    def test_noise_sits_at_a_level_that_is_the_optimal_forecast(self):
-        for series in self.dataset:
-            if series.process != NOISE:
-                continue
-            self.assertEqual(series.track, "noise")
-            optimal = series.optimal_forecast
-            self.assertTrue((optimal == optimal[0]).all())
-            if FAMILIES[series.family].track == SYMMETRIC:
-                self.assertAlmostEqual(
-                    optimal[0], series.start, delta=1e-9 * series.scale
+    def test_the_steps_have_mean_zero(self):
+        # Over many series the walk ends, on average, where the context ended.
+        for track in (SYMMETRIC, SKEWED):
+            with self.subTest(track):
+                moves = np.array(
+                    [
+                        (s.future[-1] - s.context[-1]) / (s.scale * s.params["std"])
+                        for s in self.dataset
+                        if s.track == track and s.volatility == "constant"
+                    ]
                 )
-            else:
-                self.assertNotAlmostEqual(
-                    optimal[0], series.start, delta=1e-3 * series.scale
-                )
+                error = moves.std() / np.sqrt(len(moves))
+                self.assertLess(abs(moves.mean()), 4 * error)
+                # 112 steps of unit variance.
+                self.assertAlmostEqual(moves.std() / np.sqrt(112), 1.0, delta=0.25)
 
     def test_a_third_of_the_symmetric_series_have_changing_volatility(self):
-        symmetric = [s for s in self.dataset if FAMILIES[s.family].track == SYMMETRIC]
+        symmetric = [s for s in self.dataset if s.track == SYMMETRIC]
         dynamic = [s for s in symmetric if s.volatility == "dynamic"]
-        self.assertEqual(len(dynamic), round(0.3 * len(symmetric)))
-        skewed = [s for s in self.dataset if FAMILIES[s.family].track == SKEWED]
+        self.assertAlmostEqual(len(dynamic) / len(symmetric), 0.3, delta=0.03)
+        skewed = [s for s in self.dataset if s.track == SKEWED]
         self.assertTrue(all(s.volatility == "constant" for s in skewed))
         for series in dynamic:
-            if series.process == WALK:
-                # The direction stays unpredictable: the optimum does not move.
-                self.assertTrue((series.optimal_offset == 0).all())
+            # The direction stays unpredictable: mean and median do not move.
+            self.assertTrue((series.median_offset == 0).all())
 
     def test_extras_do_not_change_the_target(self):
-        plain = dataclasses.replace(SMALL2, covariate_rate=0.0, quantile_paths=0)
-        for process, family, length, replicate in (
-            (WALK, "student_t", 128, 3),
-            (NOISE, "laplace", 32, 1),
-            (WALK, "normal", 512, 9),
+        plain = dataclasses.replace(SMALL3, covariate_rate=0.0, quantile_paths=0)
+        for family, length, replicate in (
+            ("student_t", 128, 3),
+            ("skew_gamma", 32, 1),
+            ("normal", 512, 0),
         ):
-            with self.subTest(process=process, family=family):
-                bare = generate_series(plain, family, length, replicate, process)
-                full = generate_series(SMALL2, family, length, replicate, process)
+            with self.subTest(family=family):
+                bare = generate_series(plain, family, length, replicate)
+                full = generate_series(SMALL3, family, length, replicate)
                 np.testing.assert_array_equal(bare.context, full.context)
                 np.testing.assert_array_equal(bare.future, full.future)
                 self.assertEqual(bare.covariates, ())
@@ -293,7 +308,7 @@ class SecondVersion(unittest.TestCase):
         # Even the walk picked for its correlation with the context: over many
         # series, its coming move is unrelated to the target's coming move.
         spec = dataclasses.replace(
-            SMALL2, covariate_rate=8.0, quantile_paths=0, dynamic_volatility=0.0
+            SMALL3, covariate_rate=8.0, quantile_paths=0, dynamic_volatility=0.0
         )
         pairs = []
         for replicate in range(300):
@@ -311,7 +326,7 @@ class SecondVersion(unittest.TestCase):
         self.assertLess(abs(np.corrcoef(moves, target)[0, 1]), 0.2)
 
     def test_true_quantiles(self):
-        spec = dataclasses.replace(SMALL2, quantile_paths=4000)
+        spec = dataclasses.replace(SMALL3, quantile_paths=4000)
         # A normal walk with constant volatility has quantiles in closed form.
         series = next(
             s
@@ -325,20 +340,16 @@ class SecondVersion(unittest.TestCase):
         for series in self.dataset:
             quantiles = series.quantile_forecast
             self.assertEqual(quantiles.shape, (9, 112))
-            np.testing.assert_array_equal(quantiles[4], series.optimal_forecast)
+            np.testing.assert_array_equal(quantiles[4], series.median_forecast)
             self.assertTrue((np.diff(quantiles[[0, 3, 5, 8]], axis=0) >= 0).all())
-            if series.process == NOISE and series.volatility == "constant":
-                # The same distribution at every step ahead.
-                self.assertTrue((quantiles == quantiles[:, :1]).all())
 
     def test_file_round_trip_keeps_covariates_and_quantiles(self):
         with tempfile.TemporaryDirectory() as folder:
             path = save_dataset(self.dataset, Path(folder) / "data.parquet")
             loaded = load_dataset(path)
         self.assertEqual(loaded.sha256, self.dataset.sha256)
-        self.assertEqual(loaded.spec, SMALL2.to_dict())
+        self.assertEqual(loaded.spec, SMALL3.to_dict())
         for before, after in zip(self.dataset, loaded):
-            self.assertEqual(before.process, after.process)
             self.assertEqual(before.volatility, after.volatility)
             self.assertEqual(len(before.covariates), len(after.covariates))
             for old, new in zip(before.covariates, after.covariates):
@@ -347,10 +358,6 @@ class SecondVersion(unittest.TestCase):
                 )
                 np.testing.assert_array_equal(old.values, new.values)
             np.testing.assert_array_equal(before.quantile_offset, after.quantile_offset)
-
-    def test_two_point_steps_cannot_be_noise(self):
-        with self.assertRaises(ValueError):
-            Spec(name="bad", processes={NOISE: 1.0}, families={"skew_two_point": 1})
 
 
 class Scores(unittest.TestCase):
@@ -367,24 +374,37 @@ class Scores(unittest.TestCase):
     def overall(self, model, track):
         return self.results["models"][model]["tracks"][track]["overall"]
 
-    def test_naive_is_exactly_optimal_on_the_symmetric_track(self):
-        row = self.overall("naive", SYMMETRIC)
-        self.assertEqual(row["mase_ratio"], 1.0)
-        self.assertEqual(row["mase_ratio_ci95"], [1.0, 1.0])
-        self.assertEqual(row["beats_optimal"], 0.5)
-        for key in ("departure", "jump", "net_move", "oscillation", "structure_r2"):
-            self.assertEqual(row[key], 0.0)
+    def test_naive_is_the_reference_on_every_track(self):
+        for track in (ALL, SYMMETRIC, SKEWED):
+            with self.subTest(track):
+                row = self.overall("naive", track)
+                self.assertEqual(row["rmse_ratio"], 1.0)
+                self.assertEqual(row["rmse_ratio_ci95"], [1.0, 1.0])
+                self.assertEqual(row["mae_ratio"], 1.0)
+                self.assertEqual(row["beats_naive"], 0.5)
+                for key in (
+                    "departure",
+                    "jump",
+                    "net_move",
+                    "oscillation",
+                    "structure_r2",
+                ):
+                    self.assertEqual(row[key], 0.0)
+        self.assertEqual(
+            self.overall("naive", ALL)["series"],
+            self.overall("naive", SYMMETRIC)["series"]
+            + self.overall("naive", SKEWED)["series"],
+        )
+        self.assertEqual(self.results["benchmark"]["primary_metric"], "rmse_ratio")
 
-    def test_naive_is_not_optimal_on_the_skewed_track(self):
-        self.assertGreater(self.overall("naive", SKEWED)["departure"], 0.05)
-        row = self.overall("optimal", SKEWED)
-        self.assertEqual(row["departure"], 0.0)
-        self.assertEqual(row["mase_ratio"], 1.0)
-        # The optimal forecast's own shape is on record: it leaves the last value.
+    def test_the_true_median_leaves_the_last_value_only_with_skewed_steps(self):
+        row = self.overall(TRUE_MEDIAN, SYMMETRIC)
+        self.assertEqual((row["rmse_ratio"], row["departure"], row["jump"]), (1, 0, 0))
+        row = self.overall(TRUE_MEDIAN, SKEWED)
+        self.assertGreater(row["departure"], 0.05)
         self.assertGreater(row["jump"], 0.05)
-        self.assertEqual(self.overall("optimal", SYMMETRIC)["jump"], 0.0)
 
-    def test_the_optimal_forecast_has_the_lowest_expected_error(self):
+    def test_mean_and_median_are_each_best_under_their_own_error(self):
         # More series than a single run scores, so luck averages out.
         dataset = generate_dataset(
             Spec(
@@ -396,20 +416,39 @@ class Scores(unittest.TestCase):
             )
         )
         naive = run_forecaster(MODELS["naive"](), dataset)
-        results, _ = evaluate(dataset, {"naive": naive}, bootstrap=500)
-        row = results["models"]["naive"]["tracks"][SKEWED]["overall"]
-        self.assertGreater(row["mase_ratio_ci95"][0], 1.0)
+        results, per_series = evaluate(dataset, {"naive": naive}, bootstrap=500)
+        # A dataset with one track has no separate `all`.
+        self.assertEqual(list(results["models"]["naive"]["tracks"]), [SKEWED])
+        row = results["models"][TRUE_MEDIAN]["tracks"][SKEWED]["overall"]
+        # The exact median has less absolute error than the last value...
+        self.assertLess(row["mae_ratio_ci95"][1], 1.0)
+        # ...and pays for it in squared error, by the square of its distance
+        # from the last value: the mean, which is the best there.
+        rows = per_series[per_series["model"] == TRUE_MEDIAN]
+        by_id = {s.series_id: s for s in dataset}
+        extra = np.mean(
+            [
+                np.mean(by_id[i].median_offset ** 2)
+                / np.mean(np.diff(by_id[i].context) ** 2)
+                for i in rows["series_id"]
+            ]
+        )
+        difference = (rows["msse"] - rows["naive_msse"]).to_numpy()
+        spread = float(difference.std() / np.sqrt(len(difference)))
+        self.assertGreater(extra, 0)
+        self.assertAlmostEqual(float(difference.mean()), extra, delta=4 * spread)
 
-    def test_the_name_of_the_optimal_forecast_is_reserved(self):
+    def test_the_name_of_the_true_distribution_is_reserved(self):
         with self.assertRaises(ValueError):
-            evaluate(self.dataset, {"optimal": self.forecasts["naive"]})
+            evaluate(self.dataset, {TRUE_MEDIAN: self.forecasts["naive"]})
 
     def test_invented_structure_costs_error(self):
         for model in ("mean", "drift", "linear", "seasonal_naive"):
             with self.subTest(model):
                 row = self.overall(model, SYMMETRIC)
-                self.assertGreater(row["mase_ratio_ci95"][0], 1.0)
-                self.assertLess(row["beats_optimal"], 0.5)
+                self.assertGreater(row["rmse_ratio"], 1.0)
+                self.assertGreater(row["mae_ratio_ci95"][0], 1.0)
+                self.assertLess(row["beats_naive"], 0.5)
                 self.assertGreater(row["departure"], 0.5)
 
     def test_structure_measures_identify_the_reference_forecasts(self):
@@ -501,7 +540,7 @@ def swayed(strength):
 class Uncertainty(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
-        cls.dataset = generate_dataset(SMALL2)
+        cls.dataset = generate_dataset(SMALL3)
         cls.forecasts = {
             "naive": run_forecaster(MODELS["naive"](), cls.dataset),
             "mean": run_forecaster(MODELS["mean"](), cls.dataset),
@@ -519,13 +558,12 @@ class Uncertainty(unittest.TestCase):
         return self.results["models"][model]["tracks"][track]
 
     def test_the_true_quantiles_are_the_floor(self):
-        for track in (SYMMETRIC, SKEWED, "noise"):
+        for track in (ALL, SYMMETRIC, SKEWED):
             with self.subTest(track):
-                row = self.track("optimal", track)["overall"]
+                row = self.track(TRUE_MEDIAN, track)["overall"]
                 self.assertEqual(row["quantile_loss_ratio"], 1.0)
                 self.assertEqual(row["band_width_ratio"], 1.0)
                 self.assertAlmostEqual(row["coverage_80"], 0.8, delta=0.06)
-                self.assertEqual(row["departure"], 0.0)
                 for name in ("naive", "mean", "median", "narrow"):
                     ratio = self.track(name, track)["overall"]["quantile_loss_ratio"]
                     self.assertGreater(ratio, 1.0)
@@ -548,26 +586,22 @@ class Uncertainty(unittest.TestCase):
         self.assertLess(bad["calibration"][8], 0.75)  # stated 90%
         self.assertGreater(bad["quantile_loss_ratio"], good["quantile_loss_ratio"])
         # Same point forecast, so the same error.
-        self.assertEqual(bad["mase_ratio"], good["mase_ratio"])
+        self.assertEqual(bad["rmse_ratio"], good["rmse_ratio"])
         curve = self.track("narrow", SYMMETRIC)["by_horizon"]
         self.assertEqual(len(curve["band_width_ratio"]), 112)
         self.assertEqual(len(curve["coverage_80"]), 112)
 
-    def test_noise_needs_the_level_not_the_last_value(self):
-        naive = self.track("naive", "noise")["overall"]
-        mean = self.track("mean", "noise")["overall"]
-        self.assertGreater(naive["mase_ratio"], 1.2)
-        self.assertLess(mean["mase_ratio"], naive["mase_ratio"])
-        self.assertLess(mean["departure"], naive["departure"])
-        # A walk's bands widen with the horizon; noise's must not.
-        self.assertGreater(naive["band_width_ratio"], 3.0)
-        self.assertAlmostEqual(
-            self.track("median", "noise")["overall"]["band_width_ratio"], 1.0, delta=0.1
-        )
+    def test_returning_to_the_mean_costs_error_on_both_halves(self):
+        for track in (ALL, SYMMETRIC, SKEWED):
+            with self.subTest(track):
+                mean = self.track("mean", track)["overall"]
+                self.assertGreater(mean["rmse_ratio_ci95"][0], 1.0)
+                self.assertGreater(mean["mae_ratio_ci95"][0], 1.0)
+                self.assertGreater(mean["departure"], 1.0)
 
     def test_groups(self):
         track = self.track("naive", SYMMETRIC)
-        self.assertEqual(sorted(track["by_state"]), ["1", "2", "3", "4", "5", "6"])
+        self.assertEqual(sorted(track["by_state"]), ["1", "2", "3", "4", "5"])
         self.assertEqual(sorted(track["by_volatility"]), ["constant", "dynamic"])
         self.assertEqual(
             sorted(track["by_context_length"], key=int), ["32", "128", "512", "2048"]
@@ -575,6 +609,12 @@ class Uncertainty(unittest.TestCase):
         self.assertEqual(
             list(self.track("naive", SKEWED)["by_volatility"]), ["constant"]
         )
+        halves = self.track("naive", ALL)["by_track"]
+        self.assertEqual(
+            {name: row["series"] for name, row in halves.items()},
+            {SKEWED: 400, SYMMETRIC: 400},
+        )
+        self.assertNotIn("by_track", track)
 
     def test_meaningless_covariates(self):
         given = sum(bool(s.covariates) for s in self.dataset)
@@ -582,7 +622,8 @@ class Uncertainty(unittest.TestCase):
         self.assertEqual(len(self.forecasts["naive"]), len(self.dataset))
         self.assertNotIn("covariates", self.track("naive", SYMMETRIC))
         total = 0
-        for track in (SYMMETRIC, SKEWED, "noise"):
+        self.assertEqual(self.track("swayed", ALL)["covariates"]["series"], given)
+        for track in (SYMMETRIC, SKEWED):
             with self.subTest(track):
                 still = self.track("unmoved", track)["covariates"]
                 moved = self.track("swayed", track)["covariates"]
@@ -611,9 +652,11 @@ class Uncertainty(unittest.TestCase):
     def test_leaderboard_has_every_section(self):
         text = leaderboard(self.results)
         for heading in (
-            "## Symmetric track",
-            "## Skewed track",
-            "## Noise track",
+            "## All series (800 series)",
+            "## Symmetric track (400 series)",
+            "## Skewed track (400 series)",
+            "RMSE vs naive (95% interval) | MAE vs naive",
+            "### Symmetric against skewed steps",
             "### Uncertainty bands",
             "### By state of randomness",
             "### Constant against changing volatility",
@@ -621,7 +664,8 @@ class Uncertainty(unittest.TestCase):
             "### History length against horizon length",
         ):
             self.assertIn(heading, text)
-        self.assertLess(text.index("## Symmetric"), text.index("## Noise"))
+        self.assertLess(text.index("## All series"), text.index("## Symmetric"))
+        self.assertLess(text.index("## Symmetric"), text.index("## Skewed"))
 
     def test_forecast_files_keep_quantiles_and_covariate_forecasts(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -670,7 +714,6 @@ class CommandLine(unittest.TestCase):
                         "context_lengths": [96, 200],
                         "series_per_weight": 4,
                         "families": {"normal": 1, "student_t": 1, "skew_gamma": 1},
-                        "processes": {"walk": 0.5, "noise": 0.5},
                         "dynamic_volatility": 0.5,
                         "covariate_rate": 1.3,
                         "quantile_paths": 200,
@@ -734,18 +777,28 @@ class CommandLine(unittest.TestCase):
             self.assertEqual(
                 set(results["models"]),
                 {
-                    "optimal",
+                    "true_median",
                     "damped",
                     "seasonal_naive",
                     "naive",
                     "drift",
                     "mean",
-                    "median",
                 },
             )
             board = (out / "leaderboard.md").read_text()
             self.assertIn("| damped |", board)
             self.assertIn("### Meaningless covariates", board)
+            # The models that were run are timed, one forecast at a time,
+            # on series of every context length; the baselines are not.
+            self.assertEqual(set(results["speed"]), {"damped", "seasonal_naive"})
+            speed = results["speed"]["seasonal_naive"]
+            self.assertEqual(set(speed["by_context_length"]), {"96", "200"})
+            self.assertEqual(speed["requests"], 24)
+            self.assertGreater(speed["median_ms"], 0)
+            self.assertGreaterEqual(speed["p95_ms"], speed["median_ms"])
+            self.assertGreater(speed["forecasts_per_second"], 0)
+            self.assertIn("## Speed", board)
+            self.assertIn("| History 96 | History 200 |", board)
             self.assertTrue((out / "per_series.parquet").is_file())
             self.assertTrue(list(out.glob("error_vs_optimal_*.png")))
 

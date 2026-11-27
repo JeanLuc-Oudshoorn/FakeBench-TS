@@ -16,18 +16,18 @@ model do when there is nothing to find?
 
 That question matters in practice. Someone who downloads a foundation model
 and hands it a series usually does not know beforehand whether the series can
-be forecast at all. If it cannot, the right answer is a flat line: the last
-observation carried forward for a random walk, the level for plain noise. A
-model that instead draws a trend or a cycle gives a confident forecast of
-something that is not there, and nothing in the output tells the user so.
+be forecast at all. If it is a random walk, the right answer is a flat line:
+the last observation carried forward. A model that instead draws a trend or a
+cycle gives a confident forecast of something that is not there, and nothing
+in the output tells the user so.
 
-FakeBench-TS measures exactly this. Every series is built from random draws
-with mean zero, so the best forecast is known exactly. Any trend, cycle or
-return to the mean in a model's forecast is something the model made up, and
-the benchmark measures how much of it there is and what it costs. Because the
-whole distribution of the future is known too, it also checks whether the
-model's uncertainty bands are as wide as they should be, and whether the model
-is misled by covariates that mean nothing.
+FakeBench-TS measures exactly this. Every series is a random walk whose steps
+have mean zero, so the best forecast is known exactly: the last observed
+value. Any trend, cycle or return to the mean in a model's forecast is
+something the model made up, and the benchmark measures how much of it there
+is and what it costs. Because the whole distribution of the future is known
+too, it also checks whether the model's uncertainty bands are as wide as they
+should be, and whether the model is misled by covariates that mean nothing.
 
 Related work: [SynTSBench](https://arxiv.org/abs/2510.20273) compares deep
 forecasting models with known optima on synthetic series with patterns to
@@ -37,23 +37,18 @@ without training.
 
 ## The series
 
-The built-in dataset `v2` has 10,000 series. Each has a history (the context)
-of 32, 128, 512 or 2,048 points, a quarter of the series each, followed by
-112 points to forecast.
+The built-in dataset `v3` has 10,000 random walks. Each value is the previous
+value plus a random step. Each series has a history (the context) of 32, 128,
+512 or 2,048 points, a quarter of the series each, followed by 112 points to
+forecast.
 
-**Two processes**
+| Half | Series | Steps |
+|---|---|---|
+| **symmetric** | 5,000 | as likely to go up by some amount as down by it |
+| **skewed** | 5,000 | mean zero, but lopsided: for example many small steps down and a few large steps up |
 
-| Process | Series | How a value is made | Best forecast |
-|---|---|---|---|
-| Random walk | 7,000 | the previous value plus a random step | the last observed value |
-| Noise | 3,000 | a level plus a random draw; nothing adds up | the level |
-
-For a random walk no history is needed to know the best forecast. For noise
-the model has to work out the level from the history, and must not mistake
-the last value for it.
-
-**Step distributions by state of randomness.** The random draws come from 13
-families. They are ordered by Mandelbrot's
+**Step distributions by state of randomness.** The steps come from 19
+families: 13 symmetric and 6 skewed. They are ordered by Mandelbrot's
 [states of randomness](https://en.wikipedia.org/wiki/Seven_states_of_randomness)
 (*Fractals and Scaling in Finance*, 1997), which sort distributions by how
 much a single draw can dominate a sum. `fakebench-ts list` prints the families
@@ -61,19 +56,51 @@ from the code.
 
 | State | What defines it | Families |
 |---|---|---|
-| 1 proper mild | no single step stands out | `normal`, `logistic`, `uniform`, `rademacher` (exactly +1 or -1), `skew_two_point`, `skew_gamma` with shape 1 or more |
-| 2 borderline mild | one of two steps can dominate; over many steps none does | `laplace`, `jump_mixture` (normal, with 1% to 10% of steps 5 to 20 times larger), `skew_gamma` with shape below 1 |
-| 3 slow, delocalized moments | tails between exponential and power law | `stretched_exponential` (random sign, Weibull size, shape 0.3 to 0.8) |
-| 4 slow, localized moments | all moments finite, each set by a different range of rare values | `sign_lognormal` (random sign, lognormal size) |
-| 5 pre-wild | power-law tails, finite variance | `student_t` (3 to 30 degrees of freedom), `student_t_heavy` above 2 degrees of freedom |
-| 6 wild | infinite variance: one step can dominate any sum | `student_t_wild` (1.2 to 2 degrees of freedom), `student_t_heavy` at 2 or fewer |
+| 1 proper mild | no single step stands out | `normal`, `logistic`, `uniform`, `arcsine`, `rademacher`, `lazy_grid`, `skellam`, `bimodal`, `skew_two_point`, `skew_poisson`, `skew_gamma` and `skew_negative_binomial` with shape or size 1 or more |
+| 2 borderline mild | one of two steps can dominate; over many steps none does | `laplace`, `jump_mixture`, `skew_inverse_gaussian`, `skew_jump`, `skew_gamma` and `skew_negative_binomial` with shape or size below 1 |
+| 3 slow, delocalized moments | tails between exponential and power law | `stretched_exponential` |
+| 4 slow, localized moments | all moments finite, each set by a different range of rare values | `sign_lognormal` |
+| 5 pre-wild | power-law tails, finite variance | `student_t` |
 
 Which family belongs to which state is this benchmark's reading of the
-criteria. The seventh state, extreme randomness, is left out: it has no mean,
-and its values are too large for the 32-bit numbers models compute with.
+criteria. The sixth state (wild: infinite variance) and the seventh (extreme:
+no mean) are left out; the next section says why.
+
+The symmetric half (5,000 series; the share of each family in brackets):
+
+| Family | Steps |
+|---|---|
+| `normal` (8%) | normal: the textbook random walk |
+| `logistic` (6%) | logistic: slightly heavier tails than normal |
+| `uniform` (6%) | uniform on [-1, 1]: bounded, no tails |
+| `arcsine` (6%) | arcsine on [-1, 1]: bounded, and most steps are near the largest possible size |
+| `rademacher` (6%) | exactly +1 or -1: a walk on a grid |
+| `lazy_grid` (6%) | +1 or -1, but no step at all 20% to 70% of the time: a grid walk with flat stretches |
+| `skellam` (6%) | the difference of two Poisson counts: whole-number steps, like arrivals minus departures |
+| `bimodal` (6%) | about +1 or about -1, almost never a small step |
+| `laplace` (8%) | double exponential: a sharp peak at zero and wider tails |
+| `jump_mixture` (10%) | normal, with 1% to 10% of the steps 5 to 20 times larger, in either direction |
+| `stretched_exponential` (10%) | random sign, Weibull size with shape 0.3 to 0.8 |
+| `sign_lognormal` (10%) | random sign, lognormal size |
+| `student_t` (12%) | Student-t with 3 to 30 degrees of freedom: power-law tails |
+
+The skewed half (5,000 series). In every family the long tail points up in
+half of the series and down in the other half:
+
+| Family | Steps |
+|---|---|
+| `skew_gamma` (20%) | centred gamma with shape 0.5 to 8: many small steps one way, fewer and larger ones the other |
+| `skew_two_point` (16%) | a frequent small step one way and a rare large step back: a sawtooth that looks like a trend with resets |
+| `skew_poisson` (16%) | centred Poisson counts with rate 0.2 to 5: whole-number events around their average |
+| `skew_negative_binomial` (16%) | centred negative binomial counts: events that come in bursts, more lopsided than Poisson |
+| `skew_inverse_gaussian` (16%) | centred inverse Gaussian: a heavier long tail than gamma, skewness 1.3 to 5.5 |
+| `skew_jump` (16%) | normal steps plus, on 1% to 10% of them, a jump of 4 to 15 step sizes that always goes the same way, balanced by a slight drift the other way |
+
+For each skewed family the median of the sum of the coming steps is known
+exactly, which the secondary measure needs (see below).
 
 Each series draws its own shape parameters, a step size between 0.01 and 1000
-(log-uniform) and, for half the series, a level away from zero.
+(log-uniform) and, for half the series, a starting value away from zero.
 
 **Changing volatility.** In 30% of the series with symmetric steps the size of
 the steps changes over time: either it drifts slowly, or calm stretches are
@@ -95,50 +122,99 @@ context, so none can help to forecast it:
 | `trend` | a straight line with a little noise |
 | `events` | a 0/1 flag that is on for 2% to 20% of the points |
 
-## What the best forecast is
+## Technical approach: why the last value is always the best forecast
 
-The benchmark scores absolute error (MAE, reported as MASE). The forecast that
-minimises expected absolute error is the **median** of the future value. The
-forecast that minimises squared error is its **mean**.
+**The claim.** For every series in the benchmark, and at every forecast step,
+no forecast has a lower expected squared error than the last observed value.
 
-- For a zero-mean random walk the mean of every future value is the last
-  observed value, whatever the shape of the step distribution.
-- The median is the last observed value only if the step distribution is
-  symmetric. With skewed steps the median of the coming steps is not zero, so
-  under absolute error the last value is slightly worse than the optimum.
+**Why it holds.** Write the last observed value as `x`. A future value is
+`x` plus the sum of the steps taken until then. Every step has mean zero and
+does not depend on anything that came before, so the sum has mean zero too,
+and the mean of the future value, given everything observed, is `x`. This
+needs nothing but mean zero: it holds for skewed steps as much as for
+symmetric ones, and it holds when the size of the steps changes over time, as
+long as their direction stays a coin toss.
 
-Results are therefore reported in three tracks:
+The forecast that minimises expected squared error is the mean of what is
+being forecast. For any forecast `f` of a future value `y` with mean `x`:
 
-| Track | Series | Optimal forecast |
-|---|---|---|
-| **symmetric** (headline) | random walks with symmetric steps | the last observed value, at every step |
-| **skewed** | random walks with skewed steps | the last value plus the exact median of the sum of the coming steps |
-| **noise** | noise around a level | the level (with skewed draws, plus the median of one draw) |
+```
+expected (y - f)^2  =  expected (y - x)^2  +  (f - x)^2
+```
 
-On the skewed track the median is known in closed form for both families, so
-models are still measured against the true optimum. On the noise track the
-optimum uses the true level, which no model can know exactly; the `mean` and
-`median` reference forecasts show what can be achieved from the history.
+The first term is the error of the last value, which no forecast can avoid.
+The second is the squared distance between the forecast and the last value.
+It is never negative, so every departure from the last value adds error, in
+expectation, by exactly its square.
 
-Absolute error is also the right choice for the heavy-tailed families: with
-infinite variance, squared error would not settle down.
+**What the benchmark scores.** The headline is therefore the root mean
+squared error (RMSE) of a model divided by the RMSE of the naive forecast,
+which repeats the last value, on the same series. It is 1 for the naive
+forecast, and no model can expect less than 1. A value of 1.05 means the
+model's forecasts carry 5% more error than was necessary, all of it from
+structure the model added.
+
+**Why the variance must be finite.** An RMSE can be calculated for any set of
+forecasts. What needs a finite variance is the claim that one forecast is
+better than another. The equation above compares two *expected* squared
+errors. With infinite variance (a Student-t with two or fewer degrees of
+freedom, for example) the first term is infinite, so the expected squared
+error of every forecast is infinite, the last value included: no forecast is
+better than any other, and the benchmark would have no best answer. In
+practice the measured RMSE of such series is set by the one or two largest
+steps in the whole dataset, and it does not settle down however many series
+are scored, so a ranking by it would be decided by a handful of series. `v3`
+therefore uses only families with a finite variance, and Mandelbrot's sixth
+state is not in it.
+
+**Mean and median.** Squared error is minimised by the mean of the future,
+absolute error by its median. For symmetric steps the two coincide at the
+last value. For skewed steps they do not: with many small steps down and a
+few large ones up, more than half of the futures end below the last value,
+so the median lies a little below it while the mean stays on it. Under
+absolute error a forecast slightly off the last value would then be the best
+one, and which forecast is best would depend on the shape of the steps.
+Squared error removes that dependence: the reference forecast is the same
+simple one for all 10,000 series.
+
+Mean absolute error is reported next to the RMSE as a secondary measure, also
+as a ratio to the naive forecast. On the skewed half that ratio can fall
+slightly below 1 for a forecast that leans towards the median.
+
+**The point forecast of a model.** The models compared here give quantiles,
+and their 50% quantile, the median, is taken as their point forecast. On the
+symmetric half this makes no difference. On the skewed half a model with a
+perfect picture of the future would still report a median that is not the
+last value, and pay a little squared error for it. To show how much, the
+exact median of every series is scored as the reference row `true median`:
+its RMSE ratio on the skewed half is the best a perfectly informed model that
+reports medians can do. Anything beyond it is the model's own.
 
 ## What is measured
 
-Everything is divided by the series' typical step: the mean absolute change
-between consecutive context values (the MASE scale).
+**Error against what happened.**
 
-**Error against what happened.** `MASE` is the usual scaled absolute error.
-The future of these series is noise, so MASE alone says little. The headline
-is **error vs optimal**: the model's mean MASE divided by the optimal
-forecast's mean MASE on the same series, with a 95% bootstrap interval. It is
-1 for the optimal forecast, and no forecast can expect less than 1.
+- `RMSE vs naive` (headline): the model's root mean squared error divided by
+  the naive forecast's on the same series, with a 95% bootstrap interval.
+  Before the squared errors of different series are pooled, each series'
+  errors are divided by the mean squared one-step change in its context (the
+  RMSSE scale), so a series with large steps does not outweigh the others.
+- `MAE vs naive`: the same ratio for mean absolute error, each series scaled
+  by the mean absolute one-step change in its context (MASE).
+- `Beats naive`: the share of series on which the model had less squared
+  error than the naive forecast. Around 50% or less is expected; beating the
+  last value on a single series is luck.
 
-**Departure from the optimal forecast.** Because the optimal forecast is known,
-the benchmark can measure the distance between it and the model's forecast
+The future of a random walk is noise, so these numbers are noisy too. The
+interval shows how much.
+
+**Departure from the last value.** Because the best forecast is known, the
+benchmark can measure the distance between it and the model's forecast
 directly, without using the future values at all. This has none of the noise
-of the error measure. `Departure` is that distance averaged over the horizon.
-It is zero for a model that invents nothing.
+of the error measures, and by the equation above it is the source of all
+avoidable error. `Departure` is that distance averaged over the horizon, in
+typical steps of the series (its mean absolute one-step change). It is zero
+for a model that invents nothing.
 
 **The shape of the forecast**, measured from the last observed value:
 
@@ -165,7 +241,7 @@ also scored on them:
   10% quantile, and so on.
 - `Band width vs true`: the width of the model's band divided by the width of
   the true band. A random walk's band widens with the square root of the
-  horizon; noise's band stays the same.
+  horizon.
 - `Quantile loss vs true quantiles`: the usual quantile (pinball) loss divided
   by the loss of the true quantiles.
 
@@ -184,16 +260,33 @@ Everything else on the leaderboard scores the forecasts made without
 covariates, so models that take covariates and models that do not are
 compared on equal terms.
 
-**Breakdowns.** Every track is also reported by state of randomness, by
+**Breakdowns.** Results are given for all series, and for the symmetric and
+the skewed half separately. Each is also reported by state of randomness, by
 constant against changing volatility, by family, and as a matrix of history
 length against horizon length. A model is asked once for all 112 steps; the
 matrix scores the first 32, the first 64 and all 112 steps of that forecast.
 
+**Speed.** `run` also times the model. After forecasting the benchmark it
+forecasts 200 series again, 50 of each history length, one series at a time
+and without covariates, and records how long each of these single forecasts
+took. A first call is made before the timing starts and is not counted,
+because the first call of a model is often much slower. The leaderboard
+reports the median and the 95th percentile in milliseconds, the median by
+history length, and how many forecasts per second the model made when it
+forecast the whole benchmark in batches.
+
+The time is that of the forecast function as `run` calls it, from contexts
+in memory to forecasts in memory, on the hardware it ran on; loading the
+model is not included. A model that fits itself to every series (classical
+methods do) has that fitting inside its time. Timings are only comparable
+between models that ran on the same machine, and the leaderboard names the
+machine. The reference forecasts that `score` adds are not timed.
+
 Reference forecasts calibrate the numbers: `naive` (last value, with the
-textbook random-walk bands), `mean` (context mean, with normal bands),
-`median` (the context's own quantiles), `drift` (average change over the
-context, continued), `linear` (recent trend, continued) and `seasonal_naive`
-(last cycle, repeated).
+textbook random-walk bands), `drift` (average change over the context,
+continued), `mean` (context mean, with normal bands), `median` (the context's
+own quantiles), `linear` (recent trend, continued) and `seasonal_naive` (last
+cycle, repeated).
 
 ## Install
 
@@ -207,19 +300,19 @@ Or run it from a checkout without installing: `PYTHONPATH=src python -m fakebenc
 ## Use
 
 ```bash
-fakebench-ts generate                         # builds data/fakebench_v2.parquet
+fakebench-ts generate                         # builds data/fakebench_v3.parquet
 fakebench-ts run --model chronos2 --option device=cuda
 fakebench-ts run --model timestral --option device=cuda
 fakebench-ts score                            # leaderboard, results.json, plots
 ```
 
 Run these from the repository folder. `generate` takes roughly 5 to 15
-minutes on one processor core and writes a file of 128 MB.
+minutes on one processor core and writes a file of about 130 MB.
 
-`run` writes one file of forecasts per model to `data/fakebench_v2/forecasts/`.
+`run` writes one file of forecasts per model to `data/fakebench_v3/forecasts/`.
 `score` reads every file there, adds the reference forecasts, and writes
 `leaderboard.md`, `results.json`, `per_series.parquet` and plots to
-`data/fakebench_v2/results/`. `run --limit 100` forecasts an even subset for a
+`data/fakebench_v3/results/`. `run --limit 100` forecasts an even subset for a
 quick trial.
 
 Built-in adapters: `chronos2`, `chronos_bolt`, `timestral`, `timeh2o`. They need
@@ -243,8 +336,8 @@ def build(device="cpu"):
     def forecast(contexts, horizon):
         # contexts: list of 1-D float arrays of equal length
         # return: array [len(contexts), 9, horizon] with the quantiles
-        #         10%, 20%, ... 90%, or [len(contexts), horizon] with the
-        #         median only
+        #         10%, 20%, ... 90%, or [len(contexts), horizon] with a
+        #         point forecast only
         return np.stack([model.predict_quantiles(c, horizon) for c in contexts])
 
     return forecast
@@ -254,8 +347,9 @@ def build(device="cpu"):
 fakebench-ts run --model my_model.py:build --name my-model --option device=cuda
 ```
 
-The 50% quantile is the point forecast, since absolute error is what is
-scored. A model that returns only the median gets no uncertainty scores.
+A model that returns quantiles is scored on its 50% quantile as the point
+forecast. A model that returns point forecasts only should return its mean,
+since squared error is what is scored; it gets no uncertainty scores.
 
 A model that takes covariates declares it and accepts two more arguments:
 
@@ -278,12 +372,20 @@ and `leaderboard` in `fakebench_ts`.
 
 | Dataset | Series | What it has | How to get it |
 |---|---|---|---|
-| `v2` (current) | 10,000 | walks and noise, six states of randomness, changing volatility, covariates, true quantiles | `fakebench-ts generate` |
+| `v3` (current) | 10,000 | random walks, half symmetric and half skewed; 19 step distributions in five states of randomness, all with finite variance; changing volatility, covariates, true quantiles | `fakebench-ts generate` |
 | `v1` | 2,100 | random walks from 10 families, contexts of 128, 512 and 2,048 | in the repository: `data/fakebench_v1.parquet` |
 
-`v2` is not final until the first leaderboard on it is published; until then
+`v3` is not final until the first leaderboard on it is published; until then
 its contents may still change. To score on `v1`, pass
-`--data data/fakebench_v1.parquet` to `run` and `score`.
+`--data data/fakebench_v1.parquet` to `run` and `score`. One of its families
+(`student_t_heavy`) has infinite variance for part of its series, so its RMSE
+figures are less stable than those of `v3`.
+
+Version 0.2 of the package had a dataset `v2` that mixed random walks with
+series of independent draws around a level, and scored absolute error against
+the median. Both were dropped in 0.3: the independent draws because they test
+something else (estimating a level), and absolute error as the headline
+because under it the best forecast depends on the shape of the steps.
 
 A dataset is fully determined by its spec (seed, families, lengths). Each
 series has its own random streams, so adding a family, a covariate or the
@@ -302,24 +404,29 @@ ones.
 
 Forecast files record the checksum of the dataset file they were made from,
 and `score` refuses forecasts made from a different file. Because of the
-rounding above, a `v2` file generated on another machine can have another
+rounding above, a `v3` file generated on another machine can have another
 checksum, so run and score a model on the same file.
 
 ## Limits
 
 - Each series is forecast once, from the end of its context. Uncertainty in
   the error ratio comes from the number of series, which the interval reflects.
-- A model that always repeats the last value is optimal on the two walk tracks
-  by construction. The benchmark measures what a model invents, not what it
-  can find, so read its results next to a benchmark with structure to find.
-  The noise track is the part where repeating the last value fails.
+- A model that always repeats the last value is optimal by construction. The
+  benchmark measures what a model invents, not what it can find, so read its
+  results next to a benchmark with structure to find.
+- Squared error gives a few series with very large steps much of the weight,
+  above all in the heavy-tailed families. The interval of the RMSE ratio
+  shows this; departure is not affected.
+- Models that give quantiles are scored on their median. On the skewed half
+  that costs even a perfect model a little squared error; the `true median`
+  row shows how much.
 - All covariates are meaningless. A model that ignores every covariate scores
   perfectly on that part, including one that would also ignore a useful
   covariate.
 - With changing volatility the true quantiles use the current volatility,
   which a model can only guess from the history.
-- Skewed steps are only used with constant volatility, and the skewed families
-  are all mild.
+- Skewed steps are only used with constant volatility, there are only two
+  skewed families, and both are mild.
 
 ## Licence
 

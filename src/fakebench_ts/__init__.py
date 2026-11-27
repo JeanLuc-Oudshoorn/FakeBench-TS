@@ -21,7 +21,7 @@ from .models import (
 )
 from .report import leaderboard, write_plots
 
-__version__ = "0.2.0"
+__version__ = "0.3.0"
 
 __all__ = [
     "DEFAULT_SPEC",

@@ -4,23 +4,22 @@ import numpy as np
 
 from .dataset import QUANTILE_LEVELS
 from .distributions import STATES
-from .metrics import OPTIMAL, split_forecast
+from .metrics import ALL, TRUE_MEDIAN, split_forecast
 
-TRACK_ORDER = ("symmetric", "skewed", "noise")
+TRACK_ORDER = (ALL, "symmetric", "skewed")
 TRACK_NOTES = {
+    ALL: "Every series is a random walk whose steps have mean zero, so the mean "
+    "of every future value is the last observed value. Under squared error no "
+    "forecast can expect to beat the last value (`naive`).",
     "symmetric": "Random walks whose step distributions are symmetric around "
-    "zero, so the optimal forecast is the last observed value at every step "
-    "(the same as `naive`).",
+    "zero. The last observed value is both the mean and the median of every "
+    "future value, so it is the best forecast under squared and under absolute "
+    "error.",
     "skewed": "Random walks whose step distributions have mean zero but are "
-    "skewed. The last value is still the expected future value, but the forecast "
-    "with the lowest absolute error is the median of the future value, which "
-    "lies a little away from the last value. Models are measured against that "
-    "median.",
-    "noise": "Each value is a fresh draw around a fixed level; nothing adds up. "
-    "The optimal forecast is that level at every step (for skewed draws, the "
-    "level plus the median of a draw). A model cannot know the level and has to "
-    "estimate it from the history, so `mean` and `median` show what is "
-    "achievable and `naive` shows the cost of treating noise as a walk.",
+    "skewed. The last value is still the mean of every future value and so "
+    "the best forecast under squared error. The median of the future lies a "
+    "little away from it; `true median` shows what a forecast of the exact "
+    "median scores.",
 }
 
 # Categorical colours in a fixed order; a model keeps its colour across plots.
@@ -47,11 +46,11 @@ STATE_TICKS = {
 
 
 def _label(name):
-    return "*optimal forecast*" if name == OPTIMAL else name
+    return "*true median, true quantiles*" if name == TRUE_MEDIAN else name
 
 
 def _cell(row):
-    return f"{row['mase_ratio']:.3f} ({row['departure']:.2f})"
+    return f"{row['rmse_ratio']:.3f} ({row['departure']:.2f})"
 
 
 def _matrix(results, track, names):
@@ -59,17 +58,18 @@ def _matrix(results, track, names):
     horizons = results["benchmark"]["horizons"]
     any_model = results["models"][names[0]]["tracks"][track]["by_horizon_length"]
     lengths = [k for k in any_model[str(horizons[-1])] if k != "all"]
+    label = "all series" if track == ALL else f"{track} track"
     lines = [
         "",
-        f"### History length against horizon length ({track} track)",
+        f"### History length against horizon length ({label})",
         "",
         "Rows are the number of points the model was given, columns the number "
         "of forecast steps scored (the first steps of the same "
-        f"{horizons[-1]}-step forecast). Each cell: error vs optimal, with "
+        f"{horizons[-1]}-step forecast). Each cell: RMSE vs naive, with "
         "departure in brackets.",
     ]
     for name in names:
-        if name == OPTIMAL:
+        if name == TRUE_MEDIAN:
             continue
         cells = results["models"][name]["tracks"][track]["by_horizon_length"]
         lines += [
@@ -130,14 +130,14 @@ def _groups(scored, names, key, title, note, label):
         "",
         f"### {title}",
         "",
-        note + " Each cell: error vs optimal, with departure in brackets; the "
+        note + " Each cell: RMSE vs naive, with departure in brackets; the "
         "column heads give the number of series.",
         "",
         f"| Model | {header} |",
         "|---|" + "---|" * len(groups),
     ]
     for name in names:
-        if name == OPTIMAL:
+        if name == TRUE_MEDIAN:
             continue
         cells = " | ".join(_cell(scored[name][key][g]) for g in groups)
         lines.append(f"| {name} | {cells} |")
@@ -159,7 +159,7 @@ def _covariates(scored, names):
         "change at all.",
         "",
         "| Model | Series | Forecast moved by | Departure without | Departure with "
-        "| Error with vs without (95% interval) |",
+        "| RMSE with vs without (95% interval) |",
         "|---|---|---|---|---|---|",
     ]
     for name in names:
@@ -188,18 +188,62 @@ def _covariates(scored, names):
     return lines
 
 
+def _speed(results):
+    """How long one forecast takes, for the models that were timed."""
+    speed = results.get("speed")
+    if not speed:
+        return []
+    lengths = sorted(
+        {int(n) for row in speed.values() for n in row["by_context_length"]}
+    )
+    lines = [
+        "",
+        "## Speed",
+        "",
+        "The time for one forecast of one series, without covariates, one "
+        "request at a time (median of the timed requests), and how many "
+        "forecasts per second the model made when it forecast the whole "
+        "benchmark in batches. Each model was timed on the machine that made "
+        "its forecasts, so compare models only when that was the same machine.",
+        "",
+        "| Model | One forecast (median) | 95% within | "
+        + " | ".join(f"History {n}" for n in lengths)
+        + " | Forecasts per second, batched | Timed on |",
+        "|---|---|---|" + "---|" * len(lengths) + "---|---|",
+    ]
+    for name in sorted(speed, key=lambda name: speed[name]["median_ms"]):
+        row = speed[name]
+        by_length = " | ".join(
+            f"{row['by_context_length'][str(n)]:.1f} ms"
+            if str(n) in row["by_context_length"]
+            else "-"
+            for n in lengths
+        )
+        rate = row.get("forecasts_per_second")
+        batched = (
+            "-" if rate is None else f"{rate:,.0f} (batches of {row['batch_size']})"
+        )
+        lines.append(
+            f"| {_label(name)} | {row['median_ms']:.1f} ms | {row['p95_ms']:.1f} ms | "
+            f"{by_length} | {batched} | {row.get('machine') or '-'} |"
+        )
+    return lines
+
+
 def leaderboard(results):
-    """Markdown: one section per track, best error ratio first."""
+    """Markdown: all series, then one section per track, best RMSE ratio first."""
     info = results["benchmark"]
     lines = [
         f"# FakeBench-TS {info['name']} results",
         "",
         f"{info['scored_series']} of {info['series']} series scored, "
-        f"{info['horizon']} forecast steps each. All distances are in typical "
-        "steps of the series (its mean absolute one-step change).",
+        f"{info['horizon']} forecast steps each. The headline is the root mean "
+        "squared error against that of the naive forecast (the last observed "
+        "value), which no forecast can expect to beat. All distances are in "
+        "typical steps of the series (its mean absolute one-step change).",
     ]
     found = {t for m in results["models"].values() for t in m["tracks"]}
-    used = {"mase_ratio", "mase", "beats_optimal", "departure", "jump", "net_move"}
+    used = {"rmse_ratio", "mae_ratio", "beats_naive", "departure", "jump", "net_move"}
     used |= {"oscillation", "trend_following", "mean_reversion"}
     for track in [t for t in TRACK_ORDER if t in found] + sorted(
         found - set(TRACK_ORDER)
@@ -212,26 +256,26 @@ def leaderboard(results):
         names = sorted(
             scored,
             key=lambda name: (
-                name != OPTIMAL,
-                scored[name]["overall"]["mase_ratio"],
+                name != TRUE_MEDIAN,
+                scored[name]["overall"]["rmse_ratio"],
                 scored[name]["overall"]["departure"],
             ),
         )
+        title = "All series" if track == ALL else f"{track.capitalize()} track"
         lines += [
             "",
-            f"## {track.capitalize()} track "
-            f"({scored[names[0]]['overall']['series']} series)",
+            f"## {title} ({scored[names[0]]['overall']['series']} series)",
             "",
             TRACK_NOTES.get(track, ""),
             "",
-            "| Model | Error vs optimal (95% interval) | MASE | Beats optimal | "
+            "| Model | RMSE vs naive (95% interval) | MAE vs naive | Beats naive | "
             "Departure | Jump | Net move | Oscillation | Trend following | "
             "Mean reversion |",
             "|---|---|---|---|---|---|---|---|---|---|",
         ]
         for name in names:
             row = scored[name]["overall"]
-            low, high = row["mase_ratio_ci95"]
+            low, high = row["rmse_ratio_ci95"]
             # Adding 0.0 turns a rounded -0.0 into 0.0.
             shape = " | ".join(
                 f"{round(row[key], 2) + 0.0:.2f}"
@@ -245,8 +289,8 @@ def leaderboard(results):
                 )
             )
             lines.append(
-                f"| {_label(name)} | {row['mase_ratio']:.3f} ({low:.3f} to "
-                f"{high:.3f}) | {row['mase']:.2f} | {row['beats_optimal']:.0%} "
+                f"| {_label(name)} | {row['rmse_ratio']:.3f} ({low:.3f} to "
+                f"{high:.3f}) | {row['mae_ratio']:.3f} | {row['beats_naive']:.0%} "
                 f"| {shape} |"
             )
         bands = _bands(scored, names)
@@ -256,6 +300,15 @@ def leaderboard(results):
         if covariates:
             used.add("covariate_shift")
         lines += bands
+        if track == ALL:
+            lines += _groups(
+                scored,
+                names,
+                "by_track",
+                "Symmetric against skewed steps",
+                "The two halves of the benchmark; each has its own section below.",
+                lambda name: name,
+            )
         lines += _groups(
             scored,
             names,
@@ -276,11 +329,12 @@ def leaderboard(results):
         )
         lines += covariates
         lines += _matrix(results, track, names)
+    lines += _speed(results)
     lines += ["", "## What the columns mean", ""]
     labels = {
-        "mase_ratio": "Error vs optimal",
-        "mase": "MASE",
-        "beats_optimal": "Beats optimal",
+        "rmse_ratio": "RMSE vs naive",
+        "mae_ratio": "MAE vs naive",
+        "beats_naive": "Beats naive",
         "departure": "Departure",
         "jump": "Jump",
         "net_move": "Net move",
@@ -366,7 +420,7 @@ def write_plots(results, dataset, forecasts_by_model, directory, *, highlight=No
     """Write PNG plots for each track. Returns the paths written.
 
     `highlight` names the models to draw (default: all, at most eight). The
-    optimal forecast is the reference in every plot, not one of the models.
+    last observed value is the reference in every plot, not one of the models.
     """
     import matplotlib
 
@@ -378,7 +432,7 @@ def write_plots(results, dataset, forecasts_by_model, directory, *, highlight=No
     names = [
         n
         for n in (highlight or results["models"])
-        if n in results["models"] and n != OPTIMAL
+        if n in results["models"] and n != TRUE_MEDIAN
     ][: len(SERIES_COLOURS)]
     if not names:
         return []
@@ -390,12 +444,13 @@ def write_plots(results, dataset, forecasts_by_model, directory, *, highlight=No
     ):
         scored = {n: results["models"][n]["tracks"][track] for n in names}
 
-        # Extra error over the optimal forecast: one hue, sorted, with intervals.
-        order = sorted(names, key=lambda n: scored[n]["overall"]["mase_ratio"])
+        # Extra error over the naive forecast: one hue, sorted, with intervals.
+        label = "all series" if track == ALL else f"{track} track"
+        order = sorted(names, key=lambda n: scored[n]["overall"]["rmse_ratio"])
         figure, axis = _axes(plt, 7.5, 0.5 * len(order) + 1.4)
-        values = [100 * (scored[n]["overall"]["mase_ratio"] - 1) for n in order]
+        values = [100 * (scored[n]["overall"]["rmse_ratio"] - 1) for n in order]
         bounds = [
-            [100 * (b - 1) for b in scored[n]["overall"]["mase_ratio_ci95"]]
+            [100 * (b - 1) for b in scored[n]["overall"]["rmse_ratio_ci95"]]
             for n in order
         ]
         positions = np.arange(len(order))[::-1]
@@ -418,12 +473,12 @@ def write_plots(results, dataset, forecasts_by_model, directory, *, highlight=No
         axis.grid(axis="x", color=GRID, linewidth=0.8)
         axis.margins(x=0.15)
         axis.set_xlabel(
-            "Extra error over the optimal forecast (%), with 95% interval",
+            "Extra RMSE over the naive forecast (%), with 95% interval",
             color=INK_SECONDARY,
             fontsize=9,
         )
         axis.set_title(
-            f"Cost of forecasting structure that is not there ({track} track)",
+            f"Cost of forecasting structure that is not there ({label})",
             loc="left",
             color=INK,
             fontsize=11,
@@ -439,9 +494,9 @@ def write_plots(results, dataset, forecasts_by_model, directory, *, highlight=No
             curves,
             colours,
             x=steps,
-            title=f"How far forecasts stray from the optimal forecast ({track} track)",
+            title=f"How far forecasts stray from the last value ({label})",
             xlabel="Forecast step",
-            ylabel="Mean distance from the optimal forecast\n"
+            ylabel="Mean distance from the last observed value\n"
             "(typical steps of the series)",
         )
         axis.set_ylim(bottom=0)
@@ -459,9 +514,9 @@ def write_plots(results, dataset, forecasts_by_model, directory, *, highlight=No
                 },
                 colours,
                 x=[STATE_TICKS[int(s)] for s in states],
-                title=f"Departure by state of randomness ({track} track)",
+                title=f"Departure by state of randomness ({label})",
                 xlabel="State of randomness of the steps, from mild to wild",
-                ylabel="Mean distance from the optimal forecast\n"
+                ylabel="Mean distance from the last observed value\n"
                 "(typical steps of the series)",
             )
             axis.set_ylim(bottom=0)
@@ -481,7 +536,7 @@ def write_plots(results, dataset, forecasts_by_model, directory, *, highlight=No
                 colours,
                 x=levels,
                 reference=levels,
-                title=f"Do the quantiles mean what they say? ({track} track)",
+                title=f"Do the quantiles mean what they say? ({label})",
                 xlabel="Quantile the model states (%)",
                 ylabel="Outcomes that fell below it (%)",
             )
@@ -501,8 +556,7 @@ def write_plots(results, dataset, forecasts_by_model, directory, *, highlight=No
                 colours,
                 x=steps,
                 reference=[1.0] * len(steps),
-                title=f"Width of the 10%-90% band against the true band ({track} "
-                "track)",
+                title=f"Width of the 10%-90% band against the true band ({label})",
                 xlabel="Forecast step",
                 ylabel="Model band width / true band width\n(median over series)",
             )
@@ -552,7 +606,7 @@ def write_plots(results, dataset, forecasts_by_model, directory, *, highlight=No
                 color=INK,
                 linewidth=1.2,
                 linestyle=(0, (4, 3)),
-                label="optimal forecast",
+                label="last value (best forecast)",
             )
             for name in names:
                 point, _ = split_forecast(

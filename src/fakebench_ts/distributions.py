@@ -1,10 +1,14 @@
 """Step distributions for the random walks.
 
 Every family has mean zero, so the expected value of every future point of a
-walk is its last observed value. The benchmark scores absolute error, whose
-best forecast is the *median* of the future value, not its mean. The two
-agree for the symmetric families. For the skewed families they differ, and
-``median_of_sum`` gives the exact median of the sum of the next ``h`` steps.
+walk is its last observed value. The benchmark scores squared error, whose
+best forecast is that expected value, whatever the shape of the steps. This
+needs a finite variance, which the built-in dataset keeps to.
+
+Absolute error is reported next to it. Its best forecast is the *median* of
+the future value. The two agree for the symmetric families. For the skewed
+families they differ, and ``median_of_sum`` gives the exact median of the sum
+of the next ``h`` steps.
 
 Each family also has a place in Mandelbrot's states of randomness (Fractals
 and Scaling in Finance, 1997), which order distributions by how much a single
@@ -17,7 +21,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 import numpy as np
-from scipy import special, stats
+from scipy import optimize, special, stats
 
 SYMMETRIC = "symmetric"
 SKEWED = "skewed"
@@ -63,8 +67,6 @@ class Family:
     median_of_sum: Callable[[dict, int], np.ndarray] = _zero_median
     # The state of randomness (a key of STATES) of a series with these parameters.
     state: Callable[[dict], int] = lambda params: 1
-    # Whether the draws can also be used as noise around a level.
-    as_noise: bool = True
 
 
 def _no_params(std):
@@ -179,6 +181,162 @@ def _two_point_median(params, horizon):
     return rare * params["rare_step"] + (steps - rare) * params["common_step"]
 
 
+def _lazy_params(rng):
+    stay = rng.uniform(0.2, 0.7)
+    return {"stay_probability": stay, "std": math.sqrt(1 - stay)}
+
+
+def _lazy_draw(rng, params, count):
+    moves = rng.integers(0, 2, count) * 2.0 - 1.0
+    return np.where(rng.random(count) < params["stay_probability"], 0.0, moves)
+
+
+def _rate_params(low, high, spread):
+    def sample(rng):
+        rate = math.exp(rng.uniform(math.log(low), math.log(high)))
+        return {"rate": rate, "std": math.sqrt(spread * rate)}
+
+    return sample
+
+
+def _skellam_draw(rng, params, count):
+    return (
+        rng.poisson(params["rate"], count) - rng.poisson(params["rate"], count)
+    ).astype(float)
+
+
+def _bimodal_params(rng):
+    spread = rng.uniform(0.1, 0.4)
+    return {"spread": spread, "std": math.sqrt(1 + spread**2)}
+
+
+def _poisson_params(rng):
+    rate = math.exp(rng.uniform(math.log(0.2), math.log(5.0)))
+    sign = _sign(rng)
+    return {
+        "rate": rate,
+        "long_tail": "up" if sign > 0 else "down",
+        "sign": sign,
+        "std": math.sqrt(rate),
+        "skewness": sign / math.sqrt(rate),
+    }
+
+
+def _poisson_draw(rng, params, count):
+    return params["sign"] * (rng.poisson(params["rate"], count) - params["rate"])
+
+
+def _poisson_median(params, horizon):
+    # The sum of h Poisson(rate) counts is Poisson(h * rate).
+    total = params["rate"] * np.arange(1, horizon + 1)
+    return params["sign"] * (stats.poisson.ppf(0.5, total) - total)
+
+
+def _negative_binomial_params(rng):
+    size = math.exp(rng.uniform(math.log(0.5), math.log(5.0)))
+    probability = rng.uniform(0.2, 0.7)
+    sign = _sign(rng)
+    return {
+        "size": size,
+        "probability": probability,
+        "long_tail": "up" if sign > 0 else "down",
+        "sign": sign,
+        "std": math.sqrt(size * (1 - probability)) / probability,
+        "skewness": sign * (2 - probability) / math.sqrt(size * (1 - probability)),
+    }
+
+
+def _negative_binomial_mean(params):
+    return params["size"] * (1 - params["probability"]) / params["probability"]
+
+
+def _negative_binomial_draw(rng, params, count):
+    counts = rng.negative_binomial(params["size"], params["probability"], count)
+    return params["sign"] * (counts - _negative_binomial_mean(params))
+
+
+def _negative_binomial_median(params, horizon):
+    # The sum of h counts with the same probability adds up the sizes.
+    steps = np.arange(1, horizon + 1)
+    total = stats.nbinom.ppf(0.5, steps * params["size"], params["probability"])
+    return params["sign"] * (total - steps * _negative_binomial_mean(params))
+
+
+def _inverse_gaussian_params(rng):
+    shape = math.exp(rng.uniform(math.log(0.3), math.log(5.0)))
+    sign = _sign(rng)
+    return {
+        "shape": shape,
+        "long_tail": "up" if sign > 0 else "down",
+        "sign": sign,
+        "std": 1 / math.sqrt(shape),
+        "skewness": sign * 3 / math.sqrt(shape),
+    }
+
+
+def _inverse_gaussian_draw(rng, params, count):
+    return params["sign"] * (rng.wald(1.0, params["shape"], count) - 1.0)
+
+
+def _inverse_gaussian_median(params, horizon):
+    # The sum of h inverse Gaussian(mean 1, shape) draws is inverse
+    # Gaussian(mean h, shape h * h * shape).
+    steps = np.arange(1, horizon + 1)
+    scale = steps**2 * params["shape"]
+    return params["sign"] * (
+        stats.invgauss.ppf(0.5, steps / scale, scale=scale) - steps
+    )
+
+
+def _one_sided_jump_params(rng):
+    probability = rng.uniform(0.01, 0.1)
+    size = rng.uniform(4.0, 15.0)
+    sign = _sign(rng)
+    spread = size**2 * probability * (1 - probability)
+    return {
+        "jump_probability": probability,
+        "jump_size": size,
+        "long_tail": "up" if sign > 0 else "down",
+        "sign": sign,
+        "std": math.sqrt(1 + spread),
+        "skewness": sign
+        * size**3
+        * probability
+        * (1 - probability)
+        * (1 - 2 * probability)
+        / (1 + spread) ** 1.5,
+    }
+
+
+def _one_sided_jump_draw(rng, params, count):
+    # Normal steps plus an occasional jump, always the same way; the jumps'
+    # mean is taken off every step, so the quiet steps drift the other way.
+    jumps = rng.random(count) < params["jump_probability"]
+    return rng.standard_normal(count) + params["sign"] * params["jump_size"] * (
+        jumps - params["jump_probability"]
+    )
+
+
+def _one_sided_jump_median(params, horizon):
+    # Given k jumps among h steps the sum is normal, and k is binomial: the
+    # median is where that mixture's distribution function reaches a half.
+    probability, size = params["jump_probability"], params["jump_size"]
+    medians = np.empty(horizon)
+    for h in range(1, horizon + 1):
+        jumps = np.arange(h + 1)
+        weights = stats.binom.pmf(jumps, h, probability)
+        centres = size * (jumps - h * probability)
+        spread = math.sqrt(h)
+
+        def excess(x):
+            return weights @ special.ndtr((x - centres) / spread) - 0.5
+
+        medians[h - 1] = optimize.brentq(
+            excess, centres[0] - 10 * spread, centres[-1] + 10 * spread, xtol=1e-12
+        )
+    return params["sign"] * medians
+
+
 FAMILIES = {
     family.name: family
     for family in (
@@ -266,6 +424,40 @@ FAMILIES = {
             state=lambda params: 4,
         ),
         Family(
+            "lazy_grid",
+            SYMMETRIC,
+            "Steps of +1 or -1, but 20% to 70% of the time no step at all: a walk "
+            "on a grid with flat stretches.",
+            _lazy_params,
+            _lazy_draw,
+        ),
+        Family(
+            "skellam",
+            SYMMETRIC,
+            "The difference of two Poisson counts (rate 0.3 to 5): whole-number "
+            "steps of varying size, like arrivals minus departures.",
+            _rate_params(0.3, 5.0, 2.0),
+            _skellam_draw,
+        ),
+        Family(
+            "bimodal",
+            SYMMETRIC,
+            "Steps of about +1 or about -1 (normal around each, spread 0.1 to "
+            "0.4): almost never a small step.",
+            _bimodal_params,
+            lambda rng, params, count: _random_signs(
+                rng, 1.0 + params["spread"] * rng.standard_normal(count)
+            ),
+        ),
+        Family(
+            "arcsine",
+            SYMMETRIC,
+            "Arcsine steps on [-1, 1]: bounded, and most steps are near the "
+            "largest possible size.",
+            _no_params(1 / math.sqrt(2.0)),
+            lambda rng, params, count: np.cos(rng.uniform(0.0, math.pi, count)),
+        ),
+        Family(
             "student_t_wild",
             SYMMETRIC,
             "Student-t steps with 1.2 to 2 degrees of freedom: the mean exists, "
@@ -292,9 +484,47 @@ FAMILIES = {
             _two_point_params,
             _two_point_draw,
             _two_point_median,
-            # A short stretch of these draws is often one repeated value,
-            # and a constant context has no scale to measure errors in.
-            as_noise=False,
+        ),
+        Family(
+            "skew_poisson",
+            SKEWED,
+            "Centred Poisson counts (rate 0.2 to 5), long tail up or down: "
+            "whole-number events around their average.",
+            _poisson_params,
+            _poisson_draw,
+            _poisson_median,
+        ),
+        Family(
+            "skew_negative_binomial",
+            SKEWED,
+            "Centred negative binomial counts (size 0.5 to 5): counts that "
+            "come in bursts, more lopsided than Poisson.",
+            _negative_binomial_params,
+            _negative_binomial_draw,
+            _negative_binomial_median,
+            # The counts' distribution is log-concave from size 1 upwards.
+            state=lambda params: 1 if params["size"] >= 1 else 2,
+        ),
+        Family(
+            "skew_inverse_gaussian",
+            SKEWED,
+            "Centred inverse Gaussian steps (shape 0.3 to 5): a heavier long "
+            "tail than gamma, skewness 1.3 to 5.5.",
+            _inverse_gaussian_params,
+            _inverse_gaussian_draw,
+            _inverse_gaussian_median,
+            state=lambda params: 2,
+        ),
+        Family(
+            "skew_jump",
+            SKEWED,
+            "Normal steps plus, on 1% to 10% of them, a jump of 4 to 15 step "
+            "sizes that always goes the same way; a slight drift the other way "
+            "balances it.",
+            _one_sided_jump_params,
+            _one_sided_jump_draw,
+            _one_sided_jump_median,
+            state=lambda params: 2,
         ),
     )
 }

@@ -1,16 +1,24 @@
 """Score forecasts against the forecast that is known to be best.
 
-All quantities are divided by the series' own typical step: the mean absolute
-difference between consecutive context values (the MASE scale with lag 1).
+Every series is a random walk whose steps have mean zero, so the mean of
+every future value is the last observed value. Under squared error no
+forecast can expect to do better than that value: the naive forecast.
 
 Two kinds of measurement come out of this:
 
-* **Error** against the values that actually followed (MASE). It is noisy,
-  because the future of a random walk is noise, so it is reported as a ratio
-  to the optimal forecast's error on the same series with a bootstrap interval.
-* **Departure** of the forecast from the optimal forecast. Because the optimal
-  forecast is known exactly, this needs no future values and has no noise from
-  them: it is zero for a model that invents nothing.
+* **Error** against the values that actually followed. The headline is the
+  root mean squared error as a ratio to the naive forecast's on the same
+  series, with a bootstrap interval. It is noisy, because the future of a
+  random walk is noise. Mean absolute error is reported next to it.
+* **Departure** of the forecast from the last value. This needs no future
+  values and has no noise from them: it is zero for a model that invents
+  nothing. The expected squared error of a forecast is that of the naive
+  forecast plus its squared departure, so departure is the part of the error
+  that is the model's own doing.
+
+Squared errors are divided by the mean squared one-step change of the context
+(the RMSSE scale), absolute errors and distances by its mean absolute one-step
+change (the MASE scale, called a typical step).
 
 A forecast with quantiles is also scored on its uncertainty: how often the
 outcomes fall inside its bands, and how its bands and its quantile loss
@@ -25,8 +33,11 @@ from .dataset import MEDIAN, QUANTILE_LEVELS
 # The recent trend a model might extrapolate is measured over this many
 # horizons at the end of the context.
 TREND_WINDOW_HORIZONS = 2
-# Name under which the optimal forecast appears among the scored models.
-OPTIMAL = "optimal"
+# Name under which the true distribution appears among the scored models: the
+# true quantiles, with the exact median as the point forecast.
+TRUE_MEDIAN = "true_median"
+# All tracks together, where a dataset has more than one.
+ALL = "all"
 # A model that takes covariates forecasts a series with covariates twice. The
 # forecast made with them is stored under the series id plus this suffix.
 COVARIATE_SUFFIX = "+cov"
@@ -34,20 +45,27 @@ _LEVELS = np.array(QUANTILE_LEVELS)[:, None]
 _BELOW = [f"below_{round(100 * level)}" for level in QUANTILE_LEVELS]
 
 DEFINITIONS = {
+    "rmse_ratio": "Root mean squared error divided by that of the naive forecast "
+    "(the last observed value) on the same series. The naive forecast is the "
+    "mean of the future, so no forecast can expect less than 1; 1.10 means 10% "
+    "more error than necessary. Each series' squared errors are divided by the "
+    "mean squared one-step change in its context before they are pooled. The "
+    "interval is a 95% bootstrap over series.",
+    "rmsse": "Root mean squared scaled error: the root of the pooled scaled "
+    "squared errors.",
+    "mae_ratio": "Mean absolute error divided by that of the naive forecast, each "
+    "series scaled by the mean absolute one-step change in its context (MASE). "
+    "Under absolute error the best forecast is the median of the future, which "
+    "for skewed steps lies a little away from the last value, so values just "
+    "below 1 are possible there.",
     "mase": "Mean absolute error over the horizon divided by the mean absolute "
     "one-step change in the context; averaged over series.",
-    "optimal_mase": "The same for the optimal forecast (the last value on the "
-    "symmetric track; the last value plus the exact median of the coming steps "
-    "on the skewed track; the level the noise sits at on the noise track).",
-    "mase_ratio": "mase / optimal_mase. 1 is the best any forecast can expect; "
-    "1.10 means 10% more error than necessary. The interval is a 95% bootstrap "
-    "over series.",
-    "geometric_mean_ratio": "Geometric mean of each series' own error ratio.",
-    "beats_optimal": "Share of series where the model had less error than the "
-    "optimal forecast (ties count half). Around 0.5 or less is expected; beating "
-    "it is luck.",
-    "departure": "Mean absolute distance between the forecast and the optimal "
-    "forecast over the horizon, in typical steps. 0 means nothing was invented.",
+    "beats_naive": "Share of series where the model had less squared error than "
+    "the naive forecast (ties count half). Around 0.5 or less is expected; "
+    "beating it is luck.",
+    "departure": "Mean absolute distance between the forecast and the last "
+    "observed value over the horizon, in typical steps. 0 means nothing was "
+    "invented.",
     "jump": "Absolute distance of the first forecast step from the last observed "
     "value.",
     "net_move": "Absolute net movement of the forecast between its first and last "
@@ -82,7 +100,13 @@ DEFINITIONS = {
 
 
 def mase_scale(context):
+    """The typical step: the mean absolute one-step change."""
     return float(np.mean(np.abs(np.diff(context))))
+
+
+def rmsse_scale(context):
+    """The root mean squared one-step change."""
+    return float(np.sqrt(np.mean(np.diff(context) ** 2)))
 
 
 def recent_slope(context, horizon):
@@ -121,7 +145,8 @@ def score_forecasts(dataset, forecasts, *, series_ids=None, steps=None):
     steps of each forecast, as if the horizon were that short. Returns a frame
     with one row per series and a dict of [series, step] arrays.
     """
-    rows, curves = [], {"error": [], "optimal_error": [], "departure": []}
+    rows = []
+    curves = {"squared_error": [], "naive_squared_error": [], "departure": []}
     for series in dataset:
         if series_ids is not None and series.series_id not in series_ids:
             continue
@@ -134,12 +159,12 @@ def score_forecasts(dataset, forecasts, *, series_ids=None, steps=None):
         horizon = series.horizon if steps is None else steps
         forecast = forecast[:horizon]
         future = series.future[:horizon]
-        optimal = series.optimal_forecast[:horizon]
         scale = mase_scale(series.context)
+        squared_scale = rmsse_scale(series.context) ** 2
         last = series.context[-1]
-        distance = np.abs(forecast - optimal) / scale
-        error = np.abs(future - forecast) / scale
-        optimal_error = np.abs(future - optimal) / scale
+        distance = np.abs(forecast - last) / scale
+        squared = (future - forecast) ** 2 / squared_scale
+        naive_squared = (future - last) ** 2 / squared_scale
         # The shape the model drew, measured from the last observed value.
         path = (forecast - last) / scale
         net_move = path[-1] - path[0]
@@ -176,8 +201,10 @@ def score_forecasts(dataset, forecasts, *, series_ids=None, steps=None):
                 "state": series.state,
                 "volatility": series.volatility,
                 "context_length": series.context_length,
-                "mase": error.mean(),
-                "optimal_mase": optimal_error.mean(),
+                "msse": squared.mean(),
+                "naive_msse": naive_squared.mean(),
+                "mase": np.abs(future - forecast).mean() / scale,
+                "naive_mase": np.abs(future - last).mean() / scale,
                 "departure": distance.mean(),
                 "jump": path[0],
                 "net_move": net_move,
@@ -190,8 +217,8 @@ def score_forecasts(dataset, forecasts, *, series_ids=None, steps=None):
                 **uncertainty,
             }
         )
-        curves["error"].append(error)
-        curves["optimal_error"].append(optimal_error)
+        curves["squared_error"].append(squared)
+        curves["naive_squared_error"].append(naive_squared)
         curves["departure"].append(distance)
     if len(curves.get("coverage_80", rows)) != len(rows):
         raise ValueError("Either every forecast of a model has quantiles or none has")
@@ -246,28 +273,31 @@ def _uncertainty(frame, picks):
     }
 
 
+def _interval(values):
+    return [float(v) for v in np.quantile(values, [0.025, 0.975])]
+
+
 def summarise(frame, *, bootstrap=2000, seed=0):
     """Aggregate one model's per-series scores."""
+    msse = frame["msse"].to_numpy()
+    naive_msse = frame["naive_msse"].to_numpy()
     mase = frame["mase"].to_numpy()
-    optimal = frame["optimal_mase"].to_numpy()
+    naive_mase = frame["naive_mase"].to_numpy()
     count = len(frame)
     picks = np.random.default_rng(seed).integers(0, count, size=(bootstrap, count))
-    resampled = mase[picks].mean(1) / optimal[picks].mean(1)
-    low, high = np.quantile(resampled, [0.025, 0.975])
-    # A series where either error is exactly zero has no ratio of its own.
-    positive = (mase > 0) & (optimal > 0)
     return {
         "series": count,
+        "rmse_ratio": float(np.sqrt(msse.mean() / naive_msse.mean())),
+        "rmse_ratio_ci95": _interval(
+            np.sqrt(msse[picks].mean(1) / naive_msse[picks].mean(1))
+        ),
+        "rmsse": float(np.sqrt(msse.mean())),
+        "naive_rmsse": float(np.sqrt(naive_msse.mean())),
+        "mae_ratio": float(mase.mean() / naive_mase.mean()),
+        "mae_ratio_ci95": _interval(mase[picks].mean(1) / naive_mase[picks].mean(1)),
         "mase": float(mase.mean()),
-        "optimal_mase": float(optimal.mean()),
-        "mase_ratio": float(mase.mean() / optimal.mean()),
-        "mase_ratio_ci95": [float(low), float(high)],
-        "geometric_mean_ratio": float(
-            np.exp(np.mean(np.log(mase[positive] / optimal[positive])))
-        )
-        if positive.any()
-        else 1.0,
-        "beats_optimal": float(np.mean((mase < optimal) + 0.5 * (mase == optimal))),
+        "naive_mase": float(naive_mase.mean()),
+        "beats_naive": float(np.mean((msse < naive_msse) + 0.5 * (msse == naive_msse))),
         "departure": float(frame["departure"].mean()),
         "departure_median": float(frame["departure"].median()),
         "departure_p90": float(frame["departure"].quantile(0.9)),
@@ -282,10 +312,12 @@ def summarise(frame, *, bootstrap=2000, seed=0):
 def _by_horizon(curves, index):
     """Per-step curves over the series at `index`."""
     values = {
-        name: curves[name][index].mean(0).tolist()
-        for name in ("error", "optimal_error", "departure", "coverage_80")
-        if name in curves
+        "rmse": np.sqrt(curves["squared_error"][index].mean(0)).tolist(),
+        "naive_rmse": np.sqrt(curves["naive_squared_error"][index].mean(0)).tolist(),
+        "departure": curves["departure"][index].mean(0).tolist(),
     }
+    if "coverage_80" in curves:
+        values["coverage_80"] = curves["coverage_80"][index].mean(0).tolist()
     if "optimal_band_width" in curves:
         true = curves["optimal_band_width"][index]
         ratio = np.full(true.shape, np.nan)
@@ -305,9 +337,9 @@ def _covariate_effect(without, given, shift, covariates, *, bootstrap, seed=0):
     count = len(given)
     picks = np.random.default_rng(seed).integers(0, count, size=(bootstrap, count))
     change = (given["departure"] - without["departure"]).to_numpy()
-    mase, plain = given["mase"].to_numpy(), without["mase"].to_numpy()
-    ratios = mase[picks].mean(1) / plain[picks].mean(1)
-    best = given["optimal_mase"].mean()
+    msse, plain = given["msse"].to_numpy(), without["msse"].to_numpy()
+    ratios = np.sqrt(msse[picks].mean(1) / plain[picks].mean(1))
+    best = given["naive_msse"].mean()
 
     def part(mask):
         return {
@@ -323,15 +355,11 @@ def _covariate_effect(without, given, shift, covariates, *, bootstrap, seed=0):
         **part(np.ones(count, dtype=bool)),
         "covariate_shift_median": float(np.median(shift)),
         "departure_change": float(change.mean()),
-        "departure_change_ci95": [
-            float(v) for v in np.quantile(change[picks].mean(1), [0.025, 0.975])
-        ],
-        "mase_ratio_without": float(plain.mean() / best),
-        "mase_ratio_with": float(mase.mean() / best),
-        "error_with_vs_without": float(mase.mean() / plain.mean()),
-        "error_with_vs_without_ci95": [
-            float(v) for v in np.quantile(ratios, [0.025, 0.975])
-        ],
+        "departure_change_ci95": _interval(change[picks].mean(1)),
+        "rmse_ratio_without": float(np.sqrt(plain.mean() / best)),
+        "rmse_ratio_with": float(np.sqrt(msse.mean() / best)),
+        "error_with_vs_without": float(np.sqrt(msse.mean() / plain.mean())),
+        "error_with_vs_without_ci95": _interval(ratios),
         # A series counts under every kind of covariate it has.
         "by_kind": {
             kind: part(np.array([any(c.kind == kind for c in cs) for cs in covariates]))
@@ -349,16 +377,29 @@ def _covariate_effect(without, given, shift, covariates, *, bootstrap, seed=0):
     return effect
 
 
+def _parts(frame):
+    """(name, rows) for all series together and for each track.
+
+    A dataset with a single track has no separate `all`.
+    """
+    tracks = list(frame.groupby("track", sort=True))
+    if len(tracks) > 1:
+        yield ALL, frame
+    yield from tracks
+
+
 def evaluate(dataset, forecasts_by_model, *, bootstrap=2000, horizons=(32, 64)):
     """Score several models on the series all of them forecast.
 
+    Results are given for all series together (`all`) and for each track.
     Besides the full horizon, each model is scored on the first `horizons`
     steps of the same forecasts, for every context length: the matrix under
     `by_horizon_length` (horizon, then context length or `all`).
 
-    The optimal forecast is always scored too, as the model `optimal`, so its
-    own shape is on record where it is not simply the last value. Where the
-    dataset has the true quantiles, they are its quantiles.
+    The true distribution is always scored too, as the model `true_median`:
+    the true quantiles where the dataset has them, with the exact median as
+    the point forecast. With symmetric steps that is the naive forecast. With
+    skewed steps it shows what a perfect model that reports its median scores.
 
     A model's forecasts made with covariates (ids ending in `+cov`) are
     compared with its own forecasts of the same series without them, under
@@ -367,14 +408,14 @@ def evaluate(dataset, forecasts_by_model, *, bootstrap=2000, horizons=(32, 64)):
     Returns (results, per_series): a nested dict ready for JSON and one frame
     with a row per model and series.
     """
-    if OPTIMAL in forecasts_by_model:
-        raise ValueError(f"The model name {OPTIMAL!r} is reserved")
+    if TRUE_MEDIAN in forecasts_by_model:
+        raise ValueError(f"The model name {TRUE_MEDIAN!r} is reserved")
     with_quantiles = all(series.quantile_offset is not None for series in dataset)
     plain = {
-        OPTIMAL: {
+        TRUE_MEDIAN: {
             series.series_id: series.quantile_forecast
             if with_quantiles
-            else series.optimal_forecast
+            else series.median_forecast
             for series in dataset
         }
     }
@@ -404,12 +445,14 @@ def evaluate(dataset, forecasts_by_model, *, bootstrap=2000, horizons=(32, 64)):
             "quantile_levels": list(QUANTILE_LEVELS),
             "series": len(dataset),
             "scored_series": len(shared),
+            "primary_metric": "rmse_ratio",
         },
         "definitions": DEFINITIONS,
         "models": {},
     }
     by_id = {series.series_id: series for series in dataset}
     groups = (
+        ("track", True),
         ("family", False),
         ("state", True),
         ("volatility", True),
@@ -419,7 +462,7 @@ def evaluate(dataset, forecasts_by_model, *, bootstrap=2000, horizons=(32, 64)):
     for model, forecasts in plain.items():
         frame, curves = score_forecasts(dataset, forecasts, series_ids=shared)
         tracks = {}
-        for track, rows in frame.groupby("track", sort=True):
+        for track, rows in _parts(frame):
             tracks[track] = {
                 "overall": summarise(rows, bootstrap=bootstrap),
                 **{
@@ -428,6 +471,7 @@ def evaluate(dataset, forecasts_by_model, *, bootstrap=2000, horizons=(32, 64)):
                         for name, group in rows.groupby(column, sort=ordered)
                     }
                     for column, ordered in groups
+                    if column != "track" or track == ALL
                 },
                 "by_horizon": _by_horizon(curves, rows.index.to_numpy()),
             }
@@ -439,7 +483,7 @@ def evaluate(dataset, forecasts_by_model, *, bootstrap=2000, horizons=(32, 64)):
                     dataset, forecasts, series_ids=shared, steps=steps
                 )[0]
             )
-            for track, rows in cut.groupby("track", sort=True):
+            for track, rows in _parts(cut):
                 tracks[track].setdefault("by_horizon_length", {})[str(steps)] = {
                     "all": summarise(rows, bootstrap=bootstrap),
                     **{
@@ -465,7 +509,7 @@ def evaluate(dataset, forecasts_by_model, *, bootstrap=2000, horizons=(32, 64)):
                     for i in other["series_id"]
                 ]
             )
-            for track, rows in other.groupby("track", sort=True):
+            for track, rows in _parts(other):
                 index = rows.index.to_numpy()
                 tracks[track]["covariates"] = _covariate_effect(
                     same.loc[index].reset_index(drop=True),

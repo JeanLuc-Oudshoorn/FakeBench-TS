@@ -50,7 +50,7 @@ def _option(text):
 
 def _generate(args):
     spec = SPECS[args.spec] if args.spec in SPECS else Spec.from_json(args.spec)
-    print(f"Generating spec {spec.name}; the built-in v2 takes a few minutes")
+    print(f"Generating spec {spec.name}; the built-in v3 takes a few minutes")
 
     def progress(done, total):
         if done % 100 == 0 or done == total:
@@ -91,22 +91,28 @@ def _run(args):
     def progress(done, total):
         print(f"\r{name}: {done}/{total} series", end="", flush=True)
 
-    forecasts, seconds = timed_run(
+    forecasts, timing = timed_run(
         forecaster,
         dataset,
         batch_size=args.batch_size,
         limit=args.limit,
         progress=progress,
     )
+    seconds = timing["seconds"]
     out = args.out or _beside(args.data, "forecasts") / f"{name}.parquet"
     save_forecasts(
         forecasts,
         out,
         model=name,
         dataset=dataset,
-        details={"factory": args.model, "options": options, "seconds": seconds},
+        details={"factory": args.model, "options": options, **timing},
     )
     print(f"\nWrote {len(forecasts)} forecasts to {out} in {seconds:.1f} s")
+    if "latency" in timing:
+        print(
+            f"One forecast at a time: median {timing['latency']['median_ms']:.1f} ms "
+            f"over {timing['latency']['requests']} series"
+        )
     return 0
 
 
@@ -121,13 +127,20 @@ def _score(args):
             paths.append(item)
         elif args.forecasts:
             raise SystemExit(f"No forecast file or folder at {item}")
-    forecasts_by_model, submitted = {}, []
+    forecasts_by_model, submitted, speed = {}, [], {}
     for path in paths:
         metadata, forecasts = load_forecasts(path)
         if metadata.get("dataset_sha256") not in (None, dataset.sha256):
             raise SystemExit(f"{path} was made for a different dataset file")
         forecasts_by_model[metadata["model"]] = forecasts
         submitted.append(metadata["model"])
+        if "latency" in metadata:
+            # Measured when the forecasts were made, on that machine.
+            speed[metadata["model"]] = {
+                **metadata["latency"],
+                "forecasts_per_second": metadata.get("forecasts_per_second"),
+                "batch_size": metadata.get("batch_size"),
+            }
     covered = [
         {key for key in forecasts if not key.endswith(COVARIATE_SUFFIX)}
         for forecasts in forecasts_by_model.values()
@@ -143,6 +156,8 @@ def _score(args):
     results, per_series = evaluate(
         dataset, forecasts_by_model, bootstrap=args.bootstrap
     )
+    if speed:
+        results["speed"] = speed
     out = Path(args.out or _beside(args.data, "results"))
     out.mkdir(parents=True, exist_ok=True)
     (out / "results.json").write_text(json.dumps(results, indent=2), encoding="utf-8")
@@ -178,7 +193,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(
         prog="fakebench-ts",
         description="Benchmark forecasting models on random walks, where the "
-        "best forecast is known exactly.",
+        "best forecast is known exactly: the last observed value.",
     )
     parser.add_argument("--version", action="version", version=__version__)
     commands = parser.add_subparsers(dest="command", required=True)
@@ -229,9 +244,9 @@ def main(argv=None):
     score.add_argument(
         "--baselines",
         nargs="*",
-        default=["naive", "drift", "mean", "median"],
+        default=["naive", "drift", "mean"],
         choices=BASELINES,
-        help="reference forecasts to include (default: naive drift mean median)",
+        help="reference forecasts to include (default: naive drift mean)",
     )
     score.add_argument("--out", help="default: <data file without .parquet>/results")
     score.add_argument("--bootstrap", type=int, default=2000)
