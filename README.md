@@ -108,8 +108,11 @@ broken by bursts of steps 3 to 10 times larger. The direction of every step
 stays unpredictable, so the best forecast does not change.
 
 **Meaningless covariates.** Each series gets a Poisson number of covariates
-with mean 1.3, so about 73% of the series have at least one. Half of them are
-known over the horizon as well (like a calendar), half over the context only.
+with mean 1.3, so about 73% of the series have at least one. A model is
+given the history of each covariate, over the context only. Half of the
+covariates in the data file also have values over the horizon (like a
+calendar); these values are given to no model, because not every model has an
+input for them and all models should be tested alike.
 Every covariate is generated independently of what the target does after the
 context, so none can help to forecast it:
 
@@ -351,20 +354,19 @@ A model that returns quantiles is scored on its 50% quantile as the point
 forecast. A model that returns point forecasts only should return its mean,
 since squared error is what is scored; it gets no uncertainty scores.
 
-A model that takes covariates declares it and accepts two more arguments:
+A model that takes covariates declares it and accepts one more argument:
 
 ```python
-def forecast(contexts, horizon, past_covariates=None, known_covariates=None):
-    # past_covariates:  [len(contexts), count, context length] or None
-    # known_covariates: [len(contexts), count, context length + horizon] or None
+def forecast(contexts, horizon, past_covariates=None):
+    # past_covariates: [len(contexts), count, context length] or None
     ...
 
 
 forecast.uses_covariates = True
 ```
 
-Every batch has one context length, one number of past-only covariates and
-one number of known covariates.
+Every batch has one context length and one number of covariates. The
+covariates cover the context only: no model is given their future values.
 From Python the same steps are `load_dataset`, `run_forecaster`, `evaluate`
 and `leaderboard` in `fakebench_ts`.
 

@@ -13,11 +13,11 @@ that returns quantiles is scored on its 50% quantile; for symmetric steps
 that is the same thing.
 
 A forecaster that can use covariates sets ``forecast.uses_covariates = True``
-and accepts two more keyword arguments, each None when there is none:
-``past_covariates`` of shape ``[len(contexts), count, context length]`` and
-``known_covariates`` of shape ``[len(contexts), count, context length +
-horizon]``. It is then asked for each series with covariates twice, with and
-without them.
+and accepts one more keyword argument, ``past_covariates`` of shape
+``[len(contexts), count, context length]``. It is then asked for each series
+with covariates twice, with and without them. Every covariate is given as its
+history only. No model is given a covariate's values over the horizon, so
+models with and without an input for future values are tested alike.
 
 A factory builds a forecaster from keyword options. ``MODELS`` maps names to
 factories; ``load_factory`` also accepts ``path/to/file.py:factory`` or
@@ -174,23 +174,15 @@ def chronos2(
         cache_dir=cache_dir,
     )
 
-    def forecast(contexts, horizon, past_covariates=None, known_covariates=None):
+    def forecast(contexts, horizon, past_covariates=None):
         inputs = []
         for index, context in enumerate(contexts):
             item = {"target": np.asarray(context, dtype=np.float32)}
-            past, future = {}, {}
             if past_covariates is not None:
-                for number, values in enumerate(past_covariates[index]):
-                    past[f"past_{number}"] = np.asarray(values, dtype=np.float32)
-            if known_covariates is not None:
-                for number, values in enumerate(known_covariates[index]):
-                    values = np.asarray(values, dtype=np.float32)
-                    past[f"known_{number}"] = values[: len(context)]
-                    future[f"known_{number}"] = values[len(context) :]
-            if past:
-                item["past_covariates"] = past
-            if future:
-                item["future_covariates"] = future
+                item["past_covariates"] = {
+                    f"past_{number}": np.asarray(values, dtype=np.float32)
+                    for number, values in enumerate(past_covariates[index])
+                }
             inputs.append(item)
         quantiles, _ = pipeline.predict_quantiles(
             inputs,
@@ -247,15 +239,12 @@ def timestral(
         cache_dir=cache_dir,
     )
 
-    def forecast(contexts, horizon, past_covariates=None, known_covariates=None):
-        covariates = {
-            name: np.asarray(values, dtype=np.float32)
-            for name, values in (
-                ("past_covariates", past_covariates),
-                ("known_covariates", known_covariates),
+    def forecast(contexts, horizon, past_covariates=None):
+        covariates = {}
+        if past_covariates is not None:
+            covariates["past_covariates"] = np.asarray(
+                past_covariates, dtype=np.float32
             )
-            if values is not None
-        }
         result = forecaster.forecast(
             np.asarray(contexts, dtype=np.float32),
             prediction_length=horizon,
@@ -278,7 +267,8 @@ def timeh2o(
 ):
     """TimeH2O (needs `h2ofm` and a Hugging Face login: the weights are gated).
 
-    Quantiles. Of the covariates it uses only those known into the future.
+    Quantiles. It takes covariates only together with their future values,
+    which the benchmark gives to no model, so it forecasts without covariates.
     """
     from h2ofm import TimeH2O
 
@@ -290,19 +280,15 @@ def timeh2o(
         batch_size=int(batch_size),
     )
 
-    def forecast(contexts, horizon, past_covariates=None, known_covariates=None):
+    def forecast(contexts, horizon):
         results = model.forecast_many(
             np.asarray(contexts, dtype=np.float32),
             horizon,
-            future_covariates=None
-            if known_covariates is None
-            else np.asarray(known_covariates, dtype=np.float32),
             quantile_levels=list(QUANTILE_LEVELS),
         )
         # Each result is [step, level].
         return np.stack([result.quantiles.T for result in results])
 
-    forecast.uses_covariates = True
     return forecast
 
 
@@ -345,13 +331,19 @@ def load_factory(name):
 # ------------------------------------------------------------------- runner
 
 
-def _stack(series, known_future, length):
-    """One role's covariates of a batch as [series, count, length], or None."""
-    rows = [
-        [c.values[:length] for c in s.covariates if c.known_future == known_future]
-        for s in series
-    ]
-    return np.array(rows, dtype=np.float32) if rows[0] else None
+# How covariates reach a model; saved with the forecasts, so that forecasts
+# made when models were also given future values are not mixed with these.
+COVARIATES_GIVEN = "history only"
+
+
+def _stack(series, length):
+    """The history of a batch's covariates as [series, count, length].
+
+    Some covariates in the data also have values over the horizon; those
+    values are left out, so that every model is given the same.
+    """
+    rows = [[c.values[:length] for c in s.covariates] for s in series]
+    return np.array(rows, dtype=np.float32)
 
 
 def run_forecaster(forecaster, dataset, *, batch_size=64, limit=None, progress=None):
@@ -362,7 +354,7 @@ def run_forecaster(forecaster, dataset, *, batch_size=64, limit=None, progress=N
     with them; that forecast is stored under the series id plus `+cov`.
 
     Series are sent in batches of one context length (and, with covariates,
-    one number of covariates of each role). `limit` keeps an evenly spaced
+    one number of covariates). `limit` keeps an evenly spaced
     subset (for a quick trial); models then only compare on that subset.
     """
     selected = list(dataset)
@@ -376,8 +368,7 @@ def run_forecaster(forecaster, dataset, *, batch_size=64, limit=None, progress=N
     if getattr(forecaster, "uses_covariates", False):
         for series in selected:
             if series.covariates:
-                known = sum(c.known_future for c in series.covariates)
-                key = (series.context_length, len(series.covariates) - known, known)
+                key = (series.context_length, len(series.covariates))
                 groups.setdefault(key, []).append(series)
     total = sum(len(group) for group in groups.values())
     shapes = {(horizon,), (len(QUANTILE_LEVELS), horizon)}
@@ -391,10 +382,7 @@ def run_forecaster(forecaster, dataset, *, batch_size=64, limit=None, progress=N
                 output, suffix = forecaster(contexts, horizon), ""
             else:
                 output = forecaster(
-                    contexts,
-                    horizon,
-                    past_covariates=_stack(batch, False, length),
-                    known_covariates=_stack(batch, True, length + horizon),
+                    contexts, horizon, past_covariates=_stack(batch, length)
                 )
                 suffix = COVARIATE_SUFFIX
             output = np.asarray(output)
@@ -432,7 +420,12 @@ def save_forecasts(forecasts, path, *, model, dataset, details=None):
             ),
         }
     )
-    metadata = {"model": model, "dataset_sha256": dataset.sha256, **(details or {})}
+    metadata = {
+        "model": model,
+        "dataset_sha256": dataset.sha256,
+        "covariates": COVARIATES_GIVEN,
+        **(details or {}),
+    }
     if values and values[0].ndim == 2:
         metadata["quantile_levels"] = list(QUANTILE_LEVELS)
     pq.write_table(

@@ -350,7 +350,6 @@ def _covariate_effect(without, given, shift, covariates, *, bootstrap, seed=0):
         }
 
     kinds = sorted({c.kind for cs in covariates for c in cs})
-    known = np.array([any(c.known_future for c in cs) for cs in covariates])
     effect = {
         **part(np.ones(count, dtype=bool)),
         "covariate_shift_median": float(np.median(shift)),
@@ -364,11 +363,6 @@ def _covariate_effect(without, given, shift, covariates, *, bootstrap, seed=0):
         "by_kind": {
             kind: part(np.array([any(c.kind == kind for c in cs) for cs in covariates]))
             for kind in kinds
-        },
-        "by_role": {
-            name: part(mask)
-            for name, mask in (("known_future", known), ("past_only", ~known))
-            if mask.any()
         },
     }
     if "coverage_80" in given and "coverage_80" in without:

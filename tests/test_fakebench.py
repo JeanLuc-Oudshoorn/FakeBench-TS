@@ -520,15 +520,17 @@ def narrow():
 
 
 def swayed(strength):
-    """The textbook naive forecast, pushed around by the first known covariate."""
+    """The textbook naive forecast, pushed around by the first covariate."""
     base = MODELS["naive"]()
 
-    def forecast(contexts, horizon, past_covariates=None, known_covariates=None):
+    def forecast(contexts, horizon, past_covariates=None):
         output = base(contexts, horizon)
-        if known_covariates is not None:
+        if past_covariates is not None:
             for index, context in enumerate(contexts):
-                covariate = known_covariates[index][0]
-                move = covariate[len(context) :] - covariate[len(context) - 1]
+                covariate = past_covariates[index][0]
+                # The benchmark gives the history of a covariate, never more.
+                assert covariate.shape == (len(context),)
+                move = covariate[-1] - covariate.mean()
                 unit = np.std(np.diff(context)) / (np.std(covariate) + 1e-9)
                 output[index] += strength * unit * move
         return output.astype(np.float32)
@@ -635,11 +637,7 @@ class Uncertainty(unittest.TestCase):
                 self.assertGreater(moved["departure_change_ci95"][0], 0.0)
                 self.assertGreater(moved["departure_with"], moved["departure_without"])
                 self.assertEqual(set(moved["by_kind"]), set(COVARIATE_KINDS))
-                # It only listens to covariates that are known into the future.
-                self.assertEqual(moved["by_role"]["past_only"]["covariate_shift"], 0.0)
-                self.assertGreater(
-                    moved["by_role"]["known_future"]["covariate_shift"], 0.2
-                )
+                self.assertNotIn("by_role", moved)
         self.assertEqual(total, given)
         # The headline scores the forecasts made without covariates.
         self.assertEqual(
@@ -725,8 +723,7 @@ class CommandLine(unittest.TestCase):
             model.write_text(
                 "import numpy as np\n"
                 "def build(damping=0.5):\n"
-                "    def forecast(contexts, horizon, past_covariates=None,\n"
-                "                 known_covariates=None):\n"
+                "    def forecast(contexts, horizon, past_covariates=None):\n"
                 "        return np.array(\n"
                 "            [np.full(horizon, c[-1] * damping) for c in contexts])\n"
                 "    forecast.uses_covariates = True\n"

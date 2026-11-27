@@ -154,9 +154,9 @@ def _covariates(scored, names):
         "### Meaningless covariates",
         "",
         "For models that take covariates. Each series with covariates was "
-        "forecast twice by the same model, with and without them. The "
-        "covariates say nothing about the target, so the right response is no "
-        "change at all.",
+        "forecast twice by the same model, with and without them. Every model "
+        "is given the history of the covariates only. The covariates say "
+        "nothing about the target, so the right response is no change at all.",
         "",
         "| Model | Series | Forecast moved by | Departure without | Departure with "
         "| RMSE with vs without (95% interval) |",
@@ -171,19 +171,17 @@ def _covariates(scored, names):
             f"| {row['error_with_vs_without']:.3f} ({low:.3f} to {high:.3f}) |"
         )
     kinds = list(scored[names[0]]["covariates"]["by_kind"])
-    roles = list(scored[names[0]]["covariates"]["by_role"])
     lines += [
         "",
         "How far the forecast moved, for the series that have a covariate of "
-        "each kind, and by whether any covariate was known into the future:",
+        "each kind:",
         "",
-        "| Model | " + " | ".join(kinds + [r.replace("_", " ") for r in roles]) + " |",
-        "|---|" + "---|" * (len(kinds) + len(roles)),
+        "| Model | " + " | ".join(kinds) + " |",
+        "|---|" + "---|" * len(kinds),
     ]
     for name in names:
         row = scored[name]["covariates"]
         cells = [f"{row['by_kind'][k]['covariate_shift']:.2f}" for k in kinds]
-        cells += [f"{row['by_role'][r]['covariate_shift']:.2f}" for r in roles]
         lines.append(f"| {name} | " + " | ".join(cells) + " |")
     return lines
 
