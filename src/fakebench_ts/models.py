@@ -456,8 +456,8 @@ def measure_latency(forecaster, dataset, *, requests=LATENCY_REQUESTS):
     """Time single forecasts: one series, no covariates, the whole horizon.
 
     `requests` series are taken evenly from every context length and forecast
-    one at a time, after one call that is not counted (the first call of a
-    model is often much slower). The time is that of the forecaster as it is
+    one at a time, after one call of every context length that is not
+    counted (the first call of a model is often much slower). The time is that of the forecaster as it is
     called here: from contexts in memory to forecasts in memory, on whatever
     hardware it runs on. Returns None when `requests` is 0.
     """
@@ -470,7 +470,11 @@ def measure_latency(forecaster, dataset, *, requests=LATENCY_REQUESTS):
         chosen += [group[i] for i in sorted(set(picks))]
     if not requests or not chosen:
         return None
-    forecaster([chosen[0].context.copy()], dataset.horizon)
+    # One request of every context length that is not counted: the first
+    # call for a new input size can include one-off preparation.
+    for length in lengths:
+        first = next(series for series in chosen if series.context_length == length)
+        forecaster([first.context.copy()], dataset.horizon)
     rows = []
     for series in chosen:
         context = [series.context.copy()]
@@ -498,7 +502,15 @@ def timed_run(forecaster, dataset, *, latency_requests=LATENCY_REQUESTS, **optio
     Returns (forecasts, timing). `timing` holds the seconds the batched run
     took, the series it forecast per second, and under "latency" the time of
     single forecasts (see `measure_latency`).
+
+    The single forecasts are timed first, on the model as it was loaded. A
+    model may keep prepared state per input size within a memory budget (a
+    cache of compiled or captured graphs, say); after the batched run, with
+    its many batch sizes, such a budget can be used up and single requests
+    would be timed on a slower path than a service that only gets single
+    requests would use.
     """
+    latency = measure_latency(forecaster, dataset, requests=latency_requests)
     started = perf_counter()
     forecasts = run_forecaster(forecaster, dataset, **options)
     seconds = perf_counter() - started
@@ -507,7 +519,6 @@ def timed_run(forecaster, dataset, *, latency_requests=LATENCY_REQUESTS, **optio
         "forecasts_per_second": len(forecasts) / seconds if seconds > 0 else None,
         "batch_size": options.get("batch_size", 64),
     }
-    latency = measure_latency(forecaster, dataset, requests=latency_requests)
     if latency is not None:
         timing["latency"] = latency
     return forecasts, timing

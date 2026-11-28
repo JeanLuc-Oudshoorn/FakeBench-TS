@@ -269,11 +269,14 @@ constant against changing volatility, by family, and as a matrix of history
 length against horizon length. A model is asked once for all 112 steps; the
 matrix scores the first 32, the first 64 and all 112 steps of that forecast.
 
-**Speed.** `run` also times the model. After forecasting the benchmark it
-forecasts 200 series again, 50 of each history length, one series at a time
+**Speed.** `run` also times the model. Before forecasting the benchmark it
+forecasts 200 series, 50 of each history length, one series at a time
 and without covariates, and records how long each of these single forecasts
-took. A first call is made before the timing starts and is not counted,
-because the first call of a model is often much slower. The leaderboard
+took. One call of each history length is made before the timing starts and is
+not counted, because the first call of a model is often much slower. The
+single forecasts come first so that every model is timed as it was loaded: a
+model that keeps prepared state per input size can run out of room for it
+during the batched run, and would then be timed on a slower path. The leaderboard
 reports the median and the 95th percentile in milliseconds, the median by
 history length, and how many forecasts per second the model made when it
 forecast the whole benchmark in batches.

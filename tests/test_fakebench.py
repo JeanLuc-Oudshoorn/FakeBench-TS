@@ -690,6 +690,27 @@ class Uncertainty(unittest.TestCase):
         self.assertEqual(plain[key].shape, (112,))
         np.testing.assert_array_equal(plain[key], self.forecasts["drift"][key])
 
+    def test_single_forecasts_are_timed_before_the_batched_run(self):
+        from fakebench_ts.models import timed_run
+
+        sizes = []
+        base = MODELS["naive"]()
+
+        def forecast(contexts, horizon):
+            sizes.append(len(contexts))
+            return base(contexts, horizon)
+
+        lengths = {series.context_length for series in self.dataset}
+        forecasts, timing = timed_run(
+            forecast, self.dataset, batch_size=8, latency_requests=12
+        )
+        self.assertEqual(len(forecasts), len(self.dataset))
+        # One uncounted call per context length, then the timed ones.
+        single = len(lengths) + timing["latency"]["requests"]
+        self.assertEqual(set(sizes[:single]), {1})
+        self.assertEqual(sizes[single], 8)
+        self.assertGreater(timing["forecasts_per_second"], 0)
+
     def test_quantiles_at_other_levels_are_brought_to_the_scored_ones(self):
         levels = [0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95]
         values = np.array([[5.0, 10.0, 25.0, 50.0, 75.0, 90.0, 95.0]])
