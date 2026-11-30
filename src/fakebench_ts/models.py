@@ -1,4 +1,5 @@
-"""Forecasters: reference baselines, adapters for published models, and the runner.
+"""Forecasters: reference baselines, a classical model, adapters for published
+models, and the runner.
 
 A forecaster is any callable ``forecast(contexts, horizon)`` that takes a list
 of equal-length 1-D float arrays and returns one forecast per context, either
@@ -119,6 +120,53 @@ def seasonal_naive(period=24):
     return lambda contexts, horizon: np.array(
         [np.resize(c[-period:], horizon) for c in contexts]
     )
+
+
+# ---------------------------------------------------------- classical model
+
+# Central prediction intervals whose ends are the quantiles 10% to 40% and
+# 60% to 90%.
+INTERVALS = (80, 60, 40, 20)
+
+
+def autotheta(season_length=1):
+    """AutoTheta (needs `statsforecast`). Quantiles; no covariates.
+
+    The Theta method, the M3 competition's winner, with its variant chosen by
+    fit (standard, optimised or dynamic; additive or multiplicative), fitted
+    anew to every series: a well-known classical model that needs no tuning.
+    `season_length` 1 (the default) gives it no season, which these series do
+    not have. The quantiles are the ends of its 20% to 80% prediction
+    intervals; the 50% quantile is its point forecast. A series it cannot fit
+    gets the naive forecast instead, counted in `forecast.fallbacks`.
+    """
+    from statsforecast.models import AutoTheta
+
+    season_length = int(season_length)
+    fallback = naive()
+
+    def one(context, horizon):
+        try:
+            result = AutoTheta(season_length=season_length).forecast(
+                y=np.asarray(context, dtype=float), h=horizon, level=list(INTERVALS)
+            )
+            quantiles = np.stack(
+                [result[f"lo-{level}"] for level in INTERVALS]
+                + [result["mean"]]
+                + [result[f"hi-{level}"] for level in reversed(INTERVALS)]
+            ).astype(float)
+        except Exception:  # noqa: BLE001 - any failed fit is forecast naively
+            quantiles = None
+        if quantiles is None or not np.isfinite(quantiles).all():
+            forecast.fallbacks += 1
+            return fallback([context], horizon)[0]
+        return quantiles
+
+    def forecast(contexts, horizon):
+        return np.stack([one(context, horizon) for context in contexts])
+
+    forecast.fallbacks = 0
+    return forecast
 
 
 # ----------------------------------------------------------------- adapters
@@ -299,6 +347,7 @@ MODELS = {
     "drift": drift,
     "linear": linear,
     "seasonal_naive": seasonal_naive,
+    "autotheta": autotheta,
     "chronos2": chronos2,
     "chronos_bolt": chronos_bolt,
     "timestral": timestral,

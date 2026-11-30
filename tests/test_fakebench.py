@@ -1,6 +1,7 @@
 """Run with `python -m unittest discover -s tests` (or pytest)."""
 
 import dataclasses
+import importlib.util
 import json
 import sys
 import tempfile
@@ -719,6 +720,24 @@ class Uncertainty(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             at_quantile_levels(values[:, 2:5], levels[2:5])
+
+
+class Classical(unittest.TestCase):
+    @unittest.skipUnless(
+        importlib.util.find_spec("statsforecast"), "needs statsforecast"
+    )
+    def test_autotheta_gives_ordered_quantiles_and_follows_a_trend(self):
+        forecast = MODELS["autotheta"]()
+        rng = np.random.default_rng(3)
+        walk = np.cumsum(rng.normal(size=300))
+        trend = 0.5 * np.arange(300) + rng.normal(scale=0.1, size=300)
+        quantiles = forecast([walk, trend], 20)
+        self.assertEqual(quantiles.shape, (2, len(QUANTILE_LEVELS), 20))
+        self.assertTrue(np.all(np.diff(quantiles, axis=1) >= 0))
+        # A clean trend is continued, not held flat like the naive forecast.
+        future = 0.5 * np.arange(300, 320)
+        self.assertLess(np.abs(quantiles[1, 4] - future).mean(), 1.0)
+        self.assertEqual(forecast.fallbacks, 0)
 
 
 class CommandLine(unittest.TestCase):

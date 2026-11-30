@@ -299,6 +299,7 @@ cycle, repeated).
 ```bash
 pip install -e .            # numpy, scipy, pandas, pyarrow
 pip install -e ".[plots]"   # plus matplotlib for the plots
+pip install -e ".[theta]"   # plus statsforecast for AutoTheta
 ```
 
 Or run it from a checkout without installing: `PYTHONPATH=src python -m fakebench_ts ...`.
@@ -320,6 +321,11 @@ minutes on one processor core and writes a file of about 130 MB.
 `leaderboard.md`, `results.json`, `per_series.parquet` and plots to
 `data/fakebench_v3/results/`. `run --limit 100` forecasts an even subset for a
 quick trial.
+
+A classical model is built in as well: `autotheta`, statsforecast's AutoTheta
+(the Theta method with its variant chosen by fit, fitted to every series;
+no tuning). It runs on the CPU and needs `statsforecast`
+(`pip install -e ".[theta]"`): `fakebench-ts run --model autotheta`.
 
 Built-in adapters: `chronos2`, `chronos_bolt`, `timestral`, `timeh2o`. They need
 the model's own package (`chronos-forecasting`, `timestral`, `h2ofm`). TimeH2O's
