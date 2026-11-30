@@ -1,11 +1,13 @@
 """Run with `python -m unittest discover -s tests` (or pytest)."""
 
 import dataclasses
+import importlib.util
 import json
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 import numpy as np
 
@@ -22,10 +24,12 @@ from fakebench_ts import (  # noqa: E402
     leaderboard,
     load_dataset,
     load_forecasts,
+    metrics,  # noqa: E402
     run_forecaster,
     save_dataset,
     save_forecasts,
 )
+from fakebench_ts import dataset as dataset_module  # noqa: E402
 from fakebench_ts.cli import main  # noqa: E402
 from fakebench_ts.dataset import (  # noqa: E402
     SPECS,
@@ -36,7 +40,7 @@ from fakebench_ts.dataset import (  # noqa: E402
 )
 from fakebench_ts.distributions import SKEWED, SYMMETRIC  # noqa: E402
 from fakebench_ts.metrics import ALL, TRUE_MEDIAN  # noqa: E402
-from fakebench_ts.models import at_quantile_levels  # noqa: E402
+from fakebench_ts.models import CLASSICAL, at_quantile_levels  # noqa: E402
 from fakebench_ts.processes import (  # noqa: E402
     COVARIATE_KINDS,
     sample_volatility,
@@ -203,6 +207,28 @@ class Data(unittest.TestCase):
             reference_differences("v3", sample), [with_covariates.series_id]
         )
 
+    def test_v4_is_v3_five_times_over_and_produces_its_reference_data(self):
+        spec = SPECS["v4"]
+        self.assertEqual(
+            dataclasses.replace(spec, name="v3", series_per_weight=25), SPECS["v3"]
+        )
+        plan = list(series_plan(spec))
+        self.assertEqual(len(plan), 50_000)
+        tracks = [FAMILIES[family].track for family, _, _ in plan]
+        self.assertEqual(tracks.count(SYMMETRIC), 25_000)
+        sample = [
+            generate_series(spec, family, context_length, replicate)
+            for family, context_length, replicate in plan[::251]
+        ]
+        self.assertEqual({s.family for s in sample}, set(spec.families))
+        self.assertEqual(reference_differences("v4", sample), [])
+
+    def test_workers_generate_the_same_data(self):
+        spec = dataclasses.replace(SMALL, name="small_workers", series_per_weight=1)
+        self.assertEqual(
+            generate_dataset(spec).sha256, generate_dataset(spec, workers=2).sha256
+        )
+
     def test_squared_error_is_defined_for_every_family_of_v3(self):
         # A finite variance is what makes the last value the best forecast
         # under squared error; the wild families are left out for that reason.
@@ -346,7 +372,9 @@ class ThirdVersion(unittest.TestCase):
     def test_file_round_trip_keeps_covariates_and_quantiles(self):
         with tempfile.TemporaryDirectory() as folder:
             path = save_dataset(self.dataset, Path(folder) / "data.parquet")
-            loaded = load_dataset(path)
+            # Read in several batches, as a large file is.
+            with mock.patch.object(dataset_module, "LOAD_BATCH", 300):
+                loaded = load_dataset(path)
         self.assertEqual(loaded.sha256, self.dataset.sha256)
         self.assertEqual(loaded.spec, SMALL3.to_dict())
         for before, after in zip(self.dataset, loaded):
@@ -358,6 +386,20 @@ class ThirdVersion(unittest.TestCase):
                 )
                 np.testing.assert_array_equal(old.values, new.values)
             np.testing.assert_array_equal(before.quantile_offset, after.quantile_offset)
+
+
+class Bootstrap(unittest.TestCase):
+    def test_drawing_in_blocks_gives_the_intervals_of_one_draw(self):
+        rng = np.random.default_rng(3)
+        columns = {name: rng.random(1001) for name in ("a", "b")}
+        whole = metrics._bootstrap_means(columns, bootstrap=50)
+        with mock.patch.object(metrics, "_BOOTSTRAP_BLOCK", 7 * 1001):
+            blocks = metrics._bootstrap_means(columns, bootstrap=50)
+        picks = np.random.default_rng(0).integers(0, 1001, size=(50, 1001))
+        for name, values in columns.items():
+            self.assertEqual(len(blocks[name]), 50)
+            np.testing.assert_array_equal(blocks[name], whole[name])
+            np.testing.assert_array_equal(whole[name], values[picks].mean(1))
 
 
 class Scores(unittest.TestCase):
@@ -690,6 +732,27 @@ class Uncertainty(unittest.TestCase):
         self.assertEqual(plain[key].shape, (112,))
         np.testing.assert_array_equal(plain[key], self.forecasts["drift"][key])
 
+    def test_single_forecasts_are_timed_before_the_batched_run(self):
+        from fakebench_ts.models import timed_run
+
+        sizes = []
+        base = MODELS["naive"]()
+
+        def forecast(contexts, horizon):
+            sizes.append(len(contexts))
+            return base(contexts, horizon)
+
+        lengths = {series.context_length for series in self.dataset}
+        forecasts, timing = timed_run(
+            forecast, self.dataset, batch_size=8, latency_requests=12
+        )
+        self.assertEqual(len(forecasts), len(self.dataset))
+        # One uncounted call per context length, then the timed ones.
+        single = len(lengths) + timing["latency"]["requests"]
+        self.assertEqual(set(sizes[:single]), {1})
+        self.assertEqual(sizes[single], 8)
+        self.assertGreater(timing["forecasts_per_second"], 0)
+
     def test_quantiles_at_other_levels_are_brought_to_the_scored_ones(self):
         levels = [0.05, 0.1, 0.25, 0.5, 0.75, 0.9, 0.95]
         values = np.array([[5.0, 10.0, 25.0, 50.0, 75.0, 90.0, 95.0]])
@@ -698,6 +761,53 @@ class Uncertainty(unittest.TestCase):
         )
         with self.assertRaises(ValueError):
             at_quantile_levels(values[:, 2:5], levels[2:5])
+
+
+@unittest.skipUnless(
+    importlib.util.find_spec("statsforecast")
+    and importlib.util.find_spec("statsmodels"),
+    "needs the classical extra (statsforecast, statsmodels)",
+)
+class Classical(unittest.TestCase):
+    def setUp(self):
+        rng = np.random.default_rng(3)
+        self.walk = np.cumsum(rng.normal(size=300))
+        self.trend = 0.5 * np.arange(300) + rng.normal(scale=0.1, size=300)
+
+    def test_ordered_quantiles_and_a_trend_continued(self):
+        future = 0.5 * np.arange(300, 320)
+        for name in CLASSICAL:
+            with self.subTest(model=name):
+                forecast = MODELS[name]()
+                quantiles = forecast([self.walk, self.trend], 20)
+                self.assertEqual(quantiles.shape, (2, len(QUANTILE_LEVELS), 20))
+                self.assertTrue(np.all(np.diff(quantiles, axis=1) >= 0))
+                # A clean trend is continued, not held flat like the naive forecast.
+                self.assertLess(np.abs(quantiles[1, 4] - future).mean(), 1.5)
+                self.assertEqual(forecast.fallbacks, 0)
+
+    def test_workers_give_the_same_forecasts(self):
+        contexts = [self.walk, self.trend, self.walk[:100]]
+        alone = MODELS["holtwinters"]()(contexts, 10)
+        together = MODELS["holtwinters"](workers=2)(contexts, 10)
+        np.testing.assert_allclose(alone, together)
+
+    def test_a_cycle_is_found_and_a_failed_fit_is_forecast_naively(self):
+
+        from fakebench_ts import classical
+
+        steps = np.arange(240)
+        self.assertEqual(classical.seasonal_period(np.sin(2 * np.pi * steps / 24)), 24)
+        self.assertIsNone(classical.seasonal_period(np.arange(240.0)))
+
+        def fails(history, horizon):
+            raise ValueError("no fit")
+
+        forecast = MODELS["autoarima"]()
+        with mock.patch.dict(classical.METHODS, {"autoarima": fails}):
+            quantiles = forecast([self.walk], 5)
+        self.assertEqual(forecast.fallbacks, 1)
+        np.testing.assert_allclose(quantiles[0], classical.walk_quantiles(self.walk, 5))
 
 
 class CommandLine(unittest.TestCase):

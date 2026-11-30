@@ -4,7 +4,8 @@ import hashlib
 import json
 import math
 import zlib
-from dataclasses import asdict, dataclass, field
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 
 import numpy as np
@@ -132,7 +133,11 @@ SPECS = {
         quantile_paths=4000,
     ),
 }
-DEFAULT_SPEC = "v3"
+# v3 five times over: 50,000 random walks, so that the intervals of the
+# scores are narrower. Same seed, families and settings; a series of v3 with
+# the same family, context length and replicate has the same steps here.
+SPECS["v4"] = replace(SPECS["v3"], name="v4", series_per_weight=125)
+DEFAULT_SPEC = "v4"
 REFERENCE_FOLDER = Path(__file__).parent / "reference"
 # Windows and Linux round a few logarithms differently, which moves some
 # values by about 1e-13 of a step. Anything beyond this is different data.
@@ -335,15 +340,30 @@ def checksum(series):
     return digest.hexdigest()
 
 
-def generate_dataset(spec=None, progress=None):
-    """All series of a spec (default: the current built-in one)."""
+def _generate_planned(arguments):
+    return generate_series(*arguments)
+
+
+def generate_dataset(spec=None, progress=None, workers=1):
+    """All series of a spec (default: the current built-in one).
+
+    `workers` processes generate them side by side. Every series has its own
+    random streams, so the data does not depend on the number of workers.
+    """
     spec = SPECS[DEFAULT_SPEC] if spec is None else spec
-    plan = list(series_plan(spec))
+    plan = [(spec, *planned) for planned in series_plan(spec)]
     series = []
-    for family_name, context_length, replicate in plan:
-        series.append(generate_series(spec, family_name, context_length, replicate))
-        if progress:
-            progress(len(series), len(plan))
+    if workers > 1:
+        with ProcessPoolExecutor(int(workers)) as pool:
+            for item in pool.map(_generate_planned, plan, chunksize=64):
+                series.append(item)
+                if progress:
+                    progress(len(series), len(plan))
+    else:
+        for arguments in plan:
+            series.append(_generate_planned(arguments))
+            if progress:
+                progress(len(series), len(plan))
     return Dataset(spec.to_dict(), series, checksum(series))
 
 
@@ -478,16 +498,21 @@ def save_dataset(dataset, path):
     return path
 
 
-def _float_lists(column):
-    """A list<float> column as one NumPy array per row, without Python floats."""
-    arrays = []
-    for chunk in column.chunks:
-        values = chunk.values.to_numpy(zero_copy_only=False)
-        offsets = chunk.offsets.to_numpy()
-        arrays.extend(
-            values[offsets[i] : offsets[i + 1]].copy() for i in range(len(chunk))
-        )
-    return arrays
+# Rows read from a dataset file at a time. Reading the whole file at once
+# decompresses every column in one go: about 3 GiB of memory, briefly, for
+# the 0.7 GiB of data in v4.
+LOAD_BATCH = 2048
+
+
+def _float_lists(array):
+    """A list<float> array as one NumPy array per row.
+
+    The rows are views of one writeable copy of the array's values: no
+    Python floats, and no separate allocation per row.
+    """
+    values = np.array(array.values.to_numpy(zero_copy_only=False))
+    offsets = array.offsets.to_numpy()
+    return [values[offsets[i] : offsets[i + 1]] for i in range(len(array))]
 
 
 def _covariates(values, info):
@@ -500,39 +525,29 @@ def _covariates(values, info):
     return tuple(covariates)
 
 
-def load_dataset(path):
-    path = Path(path)
-    if not path.is_file():
-        raise FileNotFoundError(
-            f"There is no dataset at {path}. Create the default one with "
-            "`fakebench-ts generate`, or pass --data."
+def _read_series(batch):
+    """The `Series` of one record batch of a dataset file."""
+    names, rows = set(batch.schema.names), batch.num_rows
+    if "process" in names and set(batch.column("process").to_pylist()) != {"walk"}:
+        raise ValueError(
+            "the file holds noise series, which this version no longer scores; "
+            "use fakebench-ts 0.2 for it"
         )
-    table = pq.read_table(path)
-    stored = (table.schema.metadata or {}).get(METADATA_KEY)
-    if stored is None:
-        raise ValueError(f"{path} is not a FakeBench-TS dataset")
-    metadata = json.loads(stored)
-    rows, names = table.num_rows, set(table.column_names)
     plain = {
-        name: table.column(name).to_pylist()
+        name: batch.column(name).to_pylist()
         for name in ("series_id", "track", "family", "scale", "start", "params")
     }
     lists = {
-        name: _float_lists(table.column(name))
+        name: _float_lists(batch.column(name))
         for name in ("context", "future", "optimal_offset")
     }
-    if "process" in names and set(table.column("process").to_pylist()) != {"walk"}:
-        raise ValueError(
-            f"{path} holds noise series, which this version no longer scores; "
-            "use fakebench-ts 0.2 for it"
-        )
     covariates = [()] * rows
     if "covariates" in names:
         covariates = [
             _covariates(values, info)
             for values, info in zip(
-                _float_lists(table.column("covariates")),
-                table.column("covariate_info").to_pylist(),
+                _float_lists(batch.column("covariates")),
+                batch.column("covariate_info").to_pylist(),
             )
         ]
     quantiles = [None] * rows
@@ -540,9 +555,9 @@ def load_dataset(path):
         levels = len(QUANTILE_LEVELS)
         quantiles = [
             values.reshape(levels, -1)
-            for values in _float_lists(table.column("quantile_offset"))
+            for values in _float_lists(batch.column("quantile_offset"))
         ]
-    series = [
+    return [
         Series(
             series_id=plain["series_id"][i],
             track=plain["track"][i],
@@ -558,6 +573,26 @@ def load_dataset(path):
         )
         for i in range(rows)
     ]
+
+
+def load_dataset(path):
+    path = Path(path)
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"There is no dataset at {path}. Create the default one with "
+            "`fakebench-ts generate`, or pass --data."
+        )
+    with pq.ParquetFile(path, pre_buffer=False, buffer_size=1 << 20) as file:
+        stored = (file.schema_arrow.metadata or {}).get(METADATA_KEY)
+        if stored is None:
+            raise ValueError(f"{path} is not a FakeBench-TS dataset")
+        metadata = json.loads(stored)
+        series = []
+        try:
+            for batch in file.iter_batches(batch_size=LOAD_BATCH):
+                series += _read_series(batch)
+        except ValueError as error:
+            raise ValueError(f"{path}: {error}") from None
     if checksum(series) != metadata["sha256"]:
         raise ValueError(f"{path} does not match its recorded checksum")
     return Dataset(metadata["spec"], series, metadata["sha256"])

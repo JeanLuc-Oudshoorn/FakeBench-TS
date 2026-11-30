@@ -37,15 +37,15 @@ without training.
 
 ## The series
 
-The built-in dataset `v3` has 10,000 random walks. Each value is the previous
+The built-in dataset `v4` has 50,000 random walks. Each value is the previous
 value plus a random step. Each series has a history (the context) of 32, 128,
 512 or 2,048 points, a quarter of the series each, followed by 112 points to
 forecast.
 
 | Half | Series | Steps |
 |---|---|---|
-| **symmetric** | 5,000 | as likely to go up by some amount as down by it |
-| **skewed** | 5,000 | mean zero, but lopsided: for example many small steps down and a few large steps up |
+| **symmetric** | 25,000 | as likely to go up by some amount as down by it |
+| **skewed** | 25,000 | mean zero, but lopsided: for example many small steps down and a few large steps up |
 
 **Step distributions by state of randomness.** The steps come from 19
 families: 13 symmetric and 6 skewed. They are ordered by Mandelbrot's
@@ -66,7 +66,7 @@ Which family belongs to which state is this benchmark's reading of the
 criteria. The sixth state (wild: infinite variance) and the seventh (extreme:
 no mean) are left out; the next section says why.
 
-The symmetric half (5,000 series; the share of each family in brackets):
+The symmetric half (25,000 series; the share of each family in brackets):
 
 | Family | Steps |
 |---|---|
@@ -84,7 +84,7 @@ The symmetric half (5,000 series; the share of each family in brackets):
 | `sign_lognormal` (10%) | random sign, lognormal size |
 | `student_t` (12%) | Student-t with 3 to 30 degrees of freedom: power-law tails |
 
-The skewed half (5,000 series). In every family the long tail points up in
+The skewed half (25,000 series). In every family the long tail points up in
 half of the series and down in the other half:
 
 | Family | Steps |
@@ -166,7 +166,7 @@ error of every forecast is infinite, the last value included: no forecast is
 better than any other, and the benchmark would have no best answer. In
 practice the measured RMSE of such series is set by the one or two largest
 steps in the whole dataset, and it does not settle down however many series
-are scored, so a ranking by it would be decided by a handful of series. `v3`
+are scored, so a ranking by it would be decided by a handful of series. `v4`
 therefore uses only families with a finite variance, and Mandelbrot's sixth
 state is not in it.
 
@@ -178,7 +178,7 @@ so the median lies a little below it while the mean stays on it. Under
 absolute error a forecast slightly off the last value would then be the best
 one, and which forecast is best would depend on the shape of the steps.
 Squared error removes that dependence: the reference forecast is the same
-simple one for all 10,000 series.
+simple one for all 50,000 series.
 
 Mean absolute error is reported next to the RMSE as a secondary measure, also
 as a ratio to the naive forecast. On the skewed half that ratio can fall
@@ -269,11 +269,14 @@ constant against changing volatility, by family, and as a matrix of history
 length against horizon length. A model is asked once for all 112 steps; the
 matrix scores the first 32, the first 64 and all 112 steps of that forecast.
 
-**Speed.** `run` also times the model. After forecasting the benchmark it
-forecasts 200 series again, 50 of each history length, one series at a time
+**Speed.** `run` also times the model. Before forecasting the benchmark it
+forecasts 200 series, 50 of each history length, one series at a time
 and without covariates, and records how long each of these single forecasts
-took. A first call is made before the timing starts and is not counted,
-because the first call of a model is often much slower. The leaderboard
+took. One call of each history length is made before the timing starts and is
+not counted, because the first call of a model is often much slower. The
+single forecasts come first so that every model is timed as it was loaded: a
+model that keeps prepared state per input size can run out of room for it
+during the batched run, and would then be timed on a slower path. The leaderboard
 reports the median and the 95th percentile in milliseconds, the median by
 history length, and how many forecasts per second the model made when it
 forecast the whole benchmark in batches.
@@ -296,6 +299,7 @@ cycle, repeated).
 ```bash
 pip install -e .            # numpy, scipy, pandas, pyarrow
 pip install -e ".[plots]"   # plus matplotlib for the plots
+pip install -e ".[classical]"   # plus statsforecast and statsmodels for the classical models
 ```
 
 Or run it from a checkout without installing: `PYTHONPATH=src python -m fakebench_ts ...`.
@@ -303,20 +307,31 @@ Or run it from a checkout without installing: `PYTHONPATH=src python -m fakebenc
 ## Use
 
 ```bash
-fakebench-ts generate                         # builds data/fakebench_v3.parquet
+fakebench-ts generate --workers 8             # builds data/fakebench_v4.parquet
 fakebench-ts run --model chronos2 --option device=cuda
 fakebench-ts run --model timestral --option device=cuda
 fakebench-ts score                            # leaderboard, results.json, plots
 ```
 
-Run these from the repository folder. `generate` takes roughly 5 to 15
-minutes on one processor core and writes a file of about 130 MB.
+Run these from the repository folder. `generate` takes about half an hour on
+one processor core (a few minutes with `--workers 8`; the data is the same)
+and writes a file of about 680 MB.
 
-`run` writes one file of forecasts per model to `data/fakebench_v3/forecasts/`.
+`run` writes one file of forecasts per model to `data/fakebench_v4/forecasts/`.
 `score` reads every file there, adds the reference forecasts, and writes
 `leaderboard.md`, `results.json`, `per_series.parquet` and plots to
-`data/fakebench_v3/results/`. `run --limit 100` forecasts an even subset for a
+`data/fakebench_v4/results/`. `run --limit 100` forecasts an even subset for a
 quick trial.
+
+Three classical models are built in as well, each fitted anew to every
+series and needing no tuning: `holtwinters` (damped-trend exponential
+smoothing, with a season if one fits better), `autotheta` (statsforecast's
+AutoTheta) and `autoarima` (statsforecast's AutoARIMA, without a season).
+Holt-Winters and AutoTheta are given the cycle length the history suggests,
+if any, and decide themselves whether to use it. They run on the processor
+and need the `classical` extra; `--option workers=8` fits the series of a
+batch side by side: `fakebench-ts run --model autoarima --option workers=8`.
+`classical.py` describes them.
 
 Built-in adapters: `chronos2`, `chronos_bolt`, `timestral`, `timeh2o`. They need
 the model's own package (`chronos-forecasting`, `timestral`, `h2ofm`). TimeH2O's
@@ -374,14 +389,15 @@ and `leaderboard` in `fakebench_ts`.
 
 | Dataset | Series | What it has | How to get it |
 |---|---|---|---|
-| `v3` (current) | 10,000 | random walks, half symmetric and half skewed; 19 step distributions in five states of randomness, all with finite variance; changing volatility, covariates, true quantiles | `fakebench-ts generate` |
+| `v4` (current) | 50,000 | `v3` five times over: the same families, settings and seed, so that the intervals of the scores are narrower | `fakebench-ts generate` |
+| `v3` | 10,000 | random walks, half symmetric and half skewed; 19 step distributions in five states of randomness, all with finite variance; changing volatility, covariates, true quantiles | `fakebench-ts generate --spec v3` |
 | `v1` | 2,100 | random walks from 10 families, contexts of 128, 512 and 2,048 | in the repository: `data/fakebench_v1.parquet` |
 
-`v3` is not final until the first leaderboard on it is published; until then
+`v4` is not final until the first leaderboard on it is published; until then
 its contents may still change. To score on `v1`, pass
 `--data data/fakebench_v1.parquet` to `run` and `score`. One of its families
 (`student_t_heavy`) has infinite variance for part of its series, so its RMSE
-figures are less stable than those of `v3`.
+figures are less stable than those of `v3` and `v4`.
 
 Version 0.2 of the package had a dataset `v2` that mixed random walks with
 series of independent draws around a level, and scored absolute error against
@@ -406,7 +422,7 @@ ones.
 
 Forecast files record the checksum of the dataset file they were made from,
 and `score` refuses forecasts made from a different file. Because of the
-rounding above, a `v3` file generated on another machine can have another
+rounding above, a `v4` file generated on another machine can have another
 checksum, so run and score a model on the same file.
 
 ## Limits

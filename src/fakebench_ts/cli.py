@@ -50,13 +50,16 @@ def _option(text):
 
 def _generate(args):
     spec = SPECS[args.spec] if args.spec in SPECS else Spec.from_json(args.spec)
-    print(f"Generating spec {spec.name}; the built-in v3 takes a few minutes")
+    print(
+        f"Generating spec {spec.name} with {args.workers} worker(s); the built-in "
+        "v4 takes about an hour on one processor core"
+    )
 
     def progress(done, total):
         if done % 100 == 0 or done == total:
             print(f"\r{done}/{total} series", end="", flush=True)
 
-    dataset = generate_dataset(spec, progress)
+    dataset = generate_dataset(spec, progress, workers=args.workers)
     print()
     # Only the current built-in dataset goes where `run` and `score` look.
     folder = "data" if spec == SPECS[DEFAULT_SPEC] else "fakebench_data"
@@ -208,6 +211,12 @@ def main(argv=None):
         "--out",
         help=f"default: {DEFAULT_DATA} for {DEFAULT_SPEC}, "
         "fakebench_data/fakebench_<spec>.parquet for any other spec",
+    )
+    generate.add_argument(
+        "--workers",
+        type=int,
+        default=1,
+        help="processes that generate series side by side (same data); default 1",
     )
     generate.add_argument(
         "--write-reference", action="store_true", help=argparse.SUPPRESS

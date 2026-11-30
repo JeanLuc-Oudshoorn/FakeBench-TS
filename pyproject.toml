@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "fakebench-ts"
-version = "0.4.0"
+version = "0.5.0"
 description = "Benchmark of time-series foundation models on random walks, where the best forecast is known exactly"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -20,6 +20,7 @@ dependencies = [
 plots = ["matplotlib>=3.8"]
 chronos = ["chronos-forecasting>=2.0"]
 timeh2o = ["h2ofm>=0.43"]
+classical = ["statsforecast>=2.1", "statsmodels>=0.14"]
 
 [project.scripts]
 fakebench-ts = "fakebench_ts.cli:main"
