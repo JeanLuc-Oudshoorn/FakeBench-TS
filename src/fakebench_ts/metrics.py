@@ -25,6 +25,8 @@ outcomes fall inside its bands, and how its bands and its quantile loss
 compare with the true quantiles of the generating process.
 """
 
+from collections.abc import Mapping
+
 import numpy as np
 import pandas as pd
 
@@ -43,6 +45,9 @@ ALL = "all"
 COVARIATE_SUFFIX = "+cov"
 _LEVELS = np.array(QUANTILE_LEVELS)[:, None]
 _BELOW = [f"below_{round(100 * level)}" for level in QUANTILE_LEVELS]
+# Bootstrap draws made at a time (resamples x series). All 2,000 resamples
+# of 50,000 series at once take 0.8 GB, and every resampled column as much.
+_BOOTSTRAP_BLOCK = 1 << 22
 
 DEFINITIONS = {
     "rmse_ratio": "Root mean squared error divided by that of the naive forecast "
@@ -145,11 +150,22 @@ def score_forecasts(dataset, forecasts, *, series_ids=None, steps=None):
     steps of each forecast, as if the horizon were that short. Returns a frame
     with one row per series and a dict of [series, step] arrays.
     """
-    rows = []
-    curves = {"squared_error": [], "naive_squared_error": [], "departure": []}
-    for series in dataset:
-        if series_ids is not None and series.series_id not in series_ids:
-            continue
+    selected = [
+        series
+        for series in dataset
+        if series_ids is None or series.series_id in series_ids
+    ]
+    rows, curves, filled = [], {}, {}
+
+    def curve(name, values):
+        # Each curve is one [series, step] array, filled row by row.
+        if name not in curves:
+            curves[name] = np.empty((len(selected), len(values)), values.dtype)
+            filled[name] = 0
+        curves[name][filled[name]] = values
+        filled[name] += 1
+
+    for series in selected:
         try:
             forecast, quantiles = split_forecast(
                 forecasts[series.series_id], series.horizon
@@ -182,7 +198,7 @@ def score_forecasts(dataset, forecasts, *, series_ids=None, steps=None):
                 "optimal_band_width": np.nan,
                 **dict(zip(_BELOW, below.mean(axis=1))),
             }
-            curves.setdefault("coverage_80", []).append(inside.astype(float))
+            curve("coverage_80", inside.astype(float))
             true = series.quantile_forecast
             if true is not None:
                 true = true[:, :horizon]
@@ -191,8 +207,8 @@ def score_forecasts(dataset, forecasts, *, series_ids=None, steps=None):
                     _quantile_loss(true, future) / scale
                 )
                 uncertainty["optimal_band_width"] = true_width.mean()
-                curves.setdefault("band_width", []).append(width)
-                curves.setdefault("optimal_band_width", []).append(true_width)
+                curve("band_width", width)
+                curve("optimal_band_width", true_width)
         rows.append(
             {
                 "series_id": series.series_id,
@@ -217,12 +233,14 @@ def score_forecasts(dataset, forecasts, *, series_ids=None, steps=None):
                 **uncertainty,
             }
         )
-        curves["squared_error"].append(squared)
-        curves["naive_squared_error"].append(naive_squared)
-        curves["departure"].append(distance)
-    if len(curves.get("coverage_80", rows)) != len(rows):
+        curve("squared_error", squared)
+        curve("naive_squared_error", naive_squared)
+        curve("departure", distance)
+    if filled.get("coverage_80", len(rows)) != len(rows):
         raise ValueError("Either every forecast of a model has quantiles or none has")
-    return pd.DataFrame(rows), {k: np.asarray(v) for k, v in curves.items()}
+    if any(count != len(rows) for count in filled.values()):
+        raise ValueError("Some series have true quantiles and some have not")
+    return pd.DataFrame(rows), curves
 
 
 def _structure(frame):
@@ -242,7 +260,26 @@ def _structure(frame):
     }
 
 
-def _uncertainty(frame, picks):
+def _bootstrap_means(columns, *, bootstrap, seed=0):
+    """The mean of every column in each of `bootstrap` resamples of its rows.
+
+    `columns` maps names to arrays of the same length; returns the same names
+    with an array of `bootstrap` means each. The resamples are drawn a block
+    at a time from one generator, which gives the same draws, and the same
+    means, as drawing them all at once.
+    """
+    count = len(next(iter(columns.values())))
+    rng = np.random.default_rng(seed)
+    block = max(1, _BOOTSTRAP_BLOCK // max(count, 1))
+    means = {name: [] for name in columns}
+    for start in range(0, bootstrap, block):
+        picks = rng.integers(0, count, size=(min(block, bootstrap - start), count))
+        for name, values in columns.items():
+            means[name].append(values[picks].mean(1))
+    return {name: np.concatenate(parts) for name, parts in means.items()}
+
+
+def _uncertainty(frame, means):
     """The quantile part of a summary; empty for a model without quantiles."""
     if "quantile_loss" not in frame:
         return {}
@@ -256,7 +293,7 @@ def _uncertainty(frame, picks):
     best = frame["optimal_quantile_loss"].to_numpy()
     if not np.isfinite(best).all():
         return summary  # a dataset without true quantiles
-    ratios = loss[picks].mean(1) / best[picks].mean(1)
+    ratios = means["quantile_loss"] / means["optimal_quantile_loss"]
     width = frame["band_width"].to_numpy()
     true_width = frame["optimal_band_width"].to_numpy()
     wide = true_width > 0
@@ -283,18 +320,22 @@ def summarise(frame, *, bootstrap=2000, seed=0):
     naive_msse = frame["naive_msse"].to_numpy()
     mase = frame["mase"].to_numpy()
     naive_mase = frame["naive_mase"].to_numpy()
-    count = len(frame)
-    picks = np.random.default_rng(seed).integers(0, count, size=(bootstrap, count))
+    columns = {"msse": msse, "naive_msse": naive_msse, "mase": mase}
+    columns["naive_mase"] = naive_mase
+    if "optimal_quantile_loss" in frame:
+        best = frame["optimal_quantile_loss"].to_numpy()
+        if np.isfinite(best).all():  # a dataset with true quantiles
+            columns["quantile_loss"] = frame["quantile_loss"].to_numpy()
+            columns["optimal_quantile_loss"] = best
+    means = _bootstrap_means(columns, bootstrap=bootstrap, seed=seed)
     return {
-        "series": count,
+        "series": len(frame),
         "rmse_ratio": float(np.sqrt(msse.mean() / naive_msse.mean())),
-        "rmse_ratio_ci95": _interval(
-            np.sqrt(msse[picks].mean(1) / naive_msse[picks].mean(1))
-        ),
+        "rmse_ratio_ci95": _interval(np.sqrt(means["msse"] / means["naive_msse"])),
         "rmsse": float(np.sqrt(msse.mean())),
         "naive_rmsse": float(np.sqrt(naive_msse.mean())),
         "mae_ratio": float(mase.mean() / naive_mase.mean()),
-        "mae_ratio_ci95": _interval(mase[picks].mean(1) / naive_mase[picks].mean(1)),
+        "mae_ratio_ci95": _interval(means["mase"] / means["naive_mase"]),
         "mase": float(mase.mean()),
         "naive_mase": float(naive_mase.mean()),
         "beats_naive": float(np.mean((msse < naive_msse) + 0.5 * (msse == naive_msse))),
@@ -305,7 +346,7 @@ def summarise(frame, *, bootstrap=2000, seed=0):
         "net_move": float(frame["net_move"].abs().mean()),
         "oscillation": float(frame["oscillation"].mean()),
         **_structure(frame),
-        **_uncertainty(frame, picks),
+        **_uncertainty(frame, means),
     }
 
 
@@ -335,10 +376,12 @@ def _covariate_effect(without, given, shift, covariates, *, bootstrap, seed=0):
     covariates of each series.
     """
     count = len(given)
-    picks = np.random.default_rng(seed).integers(0, count, size=(bootstrap, count))
     change = (given["departure"] - without["departure"]).to_numpy()
     msse, plain = given["msse"].to_numpy(), without["msse"].to_numpy()
-    ratios = np.sqrt(msse[picks].mean(1) / plain[picks].mean(1))
+    means = _bootstrap_means(
+        {"msse": msse, "plain": plain, "change": change}, bootstrap=bootstrap, seed=seed
+    )
+    ratios = np.sqrt(means["msse"] / means["plain"])
     best = given["naive_msse"].mean()
 
     def part(mask):
@@ -354,7 +397,7 @@ def _covariate_effect(without, given, shift, covariates, *, bootstrap, seed=0):
         **part(np.ones(count, dtype=bool)),
         "covariate_shift_median": float(np.median(shift)),
         "departure_change": float(change.mean()),
-        "departure_change_ci95": _interval(change[picks].mean(1)),
+        "departure_change_ci95": _interval(means["change"]),
         "rmse_ratio_without": float(np.sqrt(plain.mean() / best)),
         "rmse_ratio_with": float(np.sqrt(msse.mean() / best)),
         "error_with_vs_without": float(np.sqrt(msse.mean() / plain.mean())),
@@ -382,6 +425,29 @@ def _parts(frame):
     yield from tracks
 
 
+class _TrueForecasts(Mapping):
+    """The true distribution of every series as a forecast, made when asked for.
+
+    Made up front for every series, the true quantiles of v4 take 0.4 GB.
+    """
+
+    def __init__(self, dataset, with_quantiles):
+        self._series = {series.series_id: series for series in dataset}
+        self._with_quantiles = with_quantiles
+
+    def __getitem__(self, series_id):
+        series = self._series[series_id]
+        if self._with_quantiles:
+            return series.quantile_forecast
+        return series.median_forecast
+
+    def __iter__(self):
+        return iter(self._series)
+
+    def __len__(self):
+        return len(self._series)
+
+
 def evaluate(dataset, forecasts_by_model, *, bootstrap=2000, horizons=(32, 64)):
     """Score several models on the series all of them forecast.
 
@@ -405,14 +471,7 @@ def evaluate(dataset, forecasts_by_model, *, bootstrap=2000, horizons=(32, 64)):
     if TRUE_MEDIAN in forecasts_by_model:
         raise ValueError(f"The model name {TRUE_MEDIAN!r} is reserved")
     with_quantiles = all(series.quantile_offset is not None for series in dataset)
-    plain = {
-        TRUE_MEDIAN: {
-            series.series_id: series.quantile_forecast
-            if with_quantiles
-            else series.median_forecast
-            for series in dataset
-        }
-    }
+    plain = {TRUE_MEDIAN: _TrueForecasts(dataset, with_quantiles)}
     given = {}
     for model, forecasts in forecasts_by_model.items():
         plain[model] = {

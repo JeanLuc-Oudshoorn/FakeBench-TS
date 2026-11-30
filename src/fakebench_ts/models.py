@@ -1,4 +1,4 @@
-"""Forecasters: reference baselines, a classical model, adapters for published
+"""Forecasters: reference baselines, classical models, adapters for published
 models, and the runner.
 
 A forecaster is any callable ``forecast(contexts, horizon)`` that takes a list
@@ -38,7 +38,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from scipy.special import ndtri
 
-from .dataset import METADATA_KEY, QUANTILE_LEVELS
+from .dataset import LOAD_BATCH, METADATA_KEY, QUANTILE_LEVELS, _float_lists
 from .metrics import COVARIATE_SUFFIX, recent_slope
 
 LEVELS = np.array(QUANTILE_LEVELS)
@@ -122,51 +122,32 @@ def seasonal_naive(period=24):
     )
 
 
-# ---------------------------------------------------------- classical model
-
-# Central prediction intervals whose ends are the quantiles 10% to 40% and
-# 60% to 90%.
-INTERVALS = (80, 60, 40, 20)
+# --------------------------------------------------------- classical models
 
 
-def autotheta(season_length=1):
-    """AutoTheta (needs `statsforecast`). Quantiles; no covariates.
+def holtwinters(workers=1):
+    """Holt-Winters, damped trend, season if it fits better (needs `statsmodels`).
 
-    The Theta method, the M3 competition's winner, with its variant chosen by
-    fit (standard, optimised or dynamic; additive or multiplicative), fitted
-    anew to every series: a well-known classical model that needs no tuning.
-    `season_length` 1 (the default) gives it no season, which these series do
-    not have. The quantiles are the ends of its 20% to 80% prediction
-    intervals; the 50% quantile is its point forecast. A series it cannot fit
-    gets the naive forecast instead, counted in `forecast.fallbacks`.
+    See `classical`. Quantiles; no covariates. `workers` processes fit the
+    series of one call side by side.
     """
-    from statsforecast.models import AutoTheta
+    from .classical import classical
 
-    season_length = int(season_length)
-    fallback = naive()
+    return classical("holtwinters", workers)
 
-    def one(context, horizon):
-        try:
-            result = AutoTheta(season_length=season_length).forecast(
-                y=np.asarray(context, dtype=float), h=horizon, level=list(INTERVALS)
-            )
-            quantiles = np.stack(
-                [result[f"lo-{level}"] for level in INTERVALS]
-                + [result["mean"]]
-                + [result[f"hi-{level}"] for level in reversed(INTERVALS)]
-            ).astype(float)
-        except Exception:  # noqa: BLE001 - any failed fit is forecast naively
-            quantiles = None
-        if quantiles is None or not np.isfinite(quantiles).all():
-            forecast.fallbacks += 1
-            return fallback([context], horizon)[0]
-        return quantiles
 
-    def forecast(contexts, horizon):
-        return np.stack([one(context, horizon) for context in contexts])
+def autotheta(workers=1):
+    """statsforecast's AutoTheta (needs `statsforecast`). See `classical`."""
+    from .classical import classical
 
-    forecast.fallbacks = 0
-    return forecast
+    return classical("autotheta", workers)
+
+
+def autoarima(workers=1):
+    """statsforecast's AutoARIMA (needs `statsforecast`). See `classical`."""
+    from .classical import classical
+
+    return classical("autoarima", workers)
 
 
 # ----------------------------------------------------------------- adapters
@@ -347,13 +328,17 @@ MODELS = {
     "drift": drift,
     "linear": linear,
     "seasonal_naive": seasonal_naive,
+    "holtwinters": holtwinters,
     "autotheta": autotheta,
+    "autoarima": autoarima,
     "chronos2": chronos2,
     "chronos_bolt": chronos_bolt,
     "timestral": timestral,
     "timeh2o": timeh2o,
 }
 BASELINES = ("naive", "mean", "median", "drift", "linear", "seasonal_naive")
+# Fitted to every series; slower than the baselines, so run like a model.
+CLASSICAL = ("holtwinters", "autotheta", "autoarima")
 
 
 def load_factory(name):
@@ -484,20 +469,25 @@ def save_forecasts(forecasts, path, *, model, dataset, details=None):
 
 
 def load_forecasts(path):
-    """Returns (metadata, {series id: forecast})."""
-    table = pq.read_table(path)
-    metadata = json.loads((table.schema.metadata or {}).get(METADATA_KEY, b"{}"))
-    metadata.setdefault("model", Path(path).stem)
-    levels = metadata.get("quantile_levels")
-    if levels is not None and tuple(levels) != QUANTILE_LEVELS:
-        raise ValueError(f"{path} has quantiles at {levels}, not {QUANTILE_LEVELS}")
-    column = table.column("forecast").combine_chunks()
-    flat = column.values.to_numpy(zero_copy_only=False)
-    offsets = column.offsets.to_numpy()
-    forecasts = {}
-    for index, series_id in enumerate(table.column("series_id").to_pylist()):
-        forecast = flat[offsets[index] : offsets[index + 1]]
-        forecasts[series_id] = forecast.reshape(len(levels), -1) if levels else forecast
+    """Returns (metadata, {series id: forecast}).
+
+    Read a batch of rows at a time, like the dataset: reading a whole file
+    at once briefly takes several times the memory of its forecasts.
+    """
+    with pq.ParquetFile(path, pre_buffer=False, buffer_size=1 << 20) as file:
+        stored = (file.schema_arrow.metadata or {}).get(METADATA_KEY, b"{}")
+        metadata = json.loads(stored)
+        metadata.setdefault("model", Path(path).stem)
+        levels = metadata.get("quantile_levels")
+        if levels is not None and tuple(levels) != QUANTILE_LEVELS:
+            raise ValueError(f"{path} has quantiles at {levels}, not {QUANTILE_LEVELS}")
+        forecasts = {}
+        for batch in file.iter_batches(batch_size=LOAD_BATCH):
+            rows = _float_lists(batch.column("forecast"))
+            for series_id, forecast in zip(batch.column("series_id").to_pylist(), rows):
+                forecasts[series_id] = (
+                    forecast.reshape(len(levels), -1) if levels else forecast
+                )
     return metadata, forecasts
 
 
